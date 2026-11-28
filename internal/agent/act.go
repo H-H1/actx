@@ -14,6 +14,7 @@ import (
 	"github.com/H-H1/actx/internal/config"
 	"github.com/H-H1/actx/internal/model"
 	"github.com/H-H1/actx/internal/protocol"
+	"github.com/H-H1/actx/internal/skills"
 	"github.com/H-H1/actx/internal/tools"
 )
 
@@ -137,6 +138,16 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 	// 通道操作（事件发送、审批等待）。
 	ctx, cancel := context.WithCancel(context.Background())
 
+	// Load skills from ACTXHome so their catalog can be rendered into the
+	// system prompt. Failures are non-fatal: the session just runs without
+	// the skill section.
+	// 从 ACTXHome 加载技能，其清单会渲染进系统提示词。加载失败不视为
+	// 致命错误：会话只是不带技能段运行。
+	loadedSkills, err := skills.Load(args.Config.ACTXHome)
+	if err != nil {
+		args.Logger.Warn("load skills", "error", err)
+	}
+
 	// ACTX is the public facade: two channels plus a cancel handle.
 	// txSub (cap 64) receives submissions; rxEvent (cap 256) emits events.
 	// ACTX 是对外门面：两条通道加一个取消句柄。
@@ -183,6 +194,9 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 		// 带缓冲的审批应答管道（容量 1）：requestApproval 阻塞读它，
 		// 直到 handleApproval 写入裁决结果。
 		approvalCh: make(chan approvalResponse, 1),
+		// Skills loaded above for prompt catalog rendering.
+		// 上面加载的技能，用于渲染提示词技能清单。
+		skills: loadedSkills,
 	}
 	// ContextManager stores the conversation history; its first item is
 	// the system message built from BaseInstructions.

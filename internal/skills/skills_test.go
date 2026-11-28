@@ -1,141 +1,56 @@
 package skills
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestLoad(t *testing.T) {
-	home := t.TempDir()
-
-	// 创建一个有效的技能
-	skillDir := filepath.Join(home, "skills", "test-skill")
-	if err := os.MkdirAll(skillDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	skillContent := "---\nname: test-skill\ndescription: A test skill\n---\n# Test Skill\nBody content."
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillContent), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 创建一个带引号的技能
-	quotedDir := filepath.Join(home, "skills", "quoted-skill")
-	if err := os.MkdirAll(quotedDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	quotedContent := "---\nname: \"quoted-skill\"\ndescription: \"Quoted description\"\n---\n# Quoted"
-	if err := os.WriteFile(filepath.Join(quotedDir, "SKILL.md"), []byte(quotedContent), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 创建一个没有 frontmatter 的技能（应使用文件夹名作为名称）
-	noFmDir := filepath.Join(home, "skills", "no-frontmatter")
-	if err := os.MkdirAll(noFmDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(noFmDir, "SKILL.md"), []byte("# No frontmatter"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 创建一个不含 SKILL.md 的文件夹（应被跳过）
-	emptyDir := filepath.Join(home, "skills", "empty-folder")
-	if err := os.MkdirAll(emptyDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	loaded, err := Load(home)
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-
-	if len(loaded) != 3 {
-		t.Fatalf("expected 3 skills, got %d", len(loaded))
-	}
-
-	// 验证 test-skill
-	ts, ok := FindByName(loaded, "test-skill")
-	if !ok {
-		t.Fatal("test-skill not found")
-	}
-	if ts.Description != "A test skill" {
-		t.Errorf("expected description 'A test skill', got '%s'", ts.Description)
-	}
-	if !strings.Contains(ts.Content, "Body content") {
-		t.Error("content should contain body")
-	}
-
-	// 验证带引号的技能
-	qs, ok := FindByName(loaded, "quoted-skill")
-	if !ok {
-		t.Fatal("quoted-skill not found")
-	}
-	if qs.Description != "Quoted description" {
-		t.Errorf("expected 'Quoted description', got '%s'", qs.Description)
-	}
-
-	// 验证无 frontmatter 的技能
-	nf, ok := FindByName(loaded, "no-frontmatter")
-	if !ok {
-		t.Fatal("no-frontmatter not found")
-	}
-	if nf.Name != "no-frontmatter" {
-		t.Errorf("expected name 'no-frontmatter', got '%s'", nf.Name)
+// TestSkillsPromptEmpty verifies that an empty skill list yields an empty
+// prompt section so callers can skip it.
+// TestSkillsPromptEmpty 验证空技能列表返回空段落，调用方可跳过。
+func TestSkillsPromptEmpty(t *testing.T) {
+	if got := SkillsPrompt(nil); got != "" {
+		t.Errorf("SkillsPrompt(nil) = %q, want empty", got)
 	}
 }
 
-func TestLoadEmptyDir(t *testing.T) {
-	home := t.TempDir()
-	loaded, err := Load(home)
-	if err != nil {
-		t.Fatalf("Load on non-existent dir should not error: %v", err)
-	}
-	if len(loaded) != 0 {
-		t.Fatalf("expected 0 skills, got %d", len(loaded))
-	}
-}
-
-func TestExtractMentions(t *testing.T) {
+// TestSkillsPromptCatalog verifies the rendered catalog contains the
+// wrapping tags, each skill's name/description/absolute path, and the
+// progressive-disclosure guidance.
+// TestSkillsPromptCatalog 验证渲染结果包含包裹标签、每个技能的
+// 名称/描述/绝对路径，以及渐进式披露指引。
+func TestSkillsPromptCatalog(t *testing.T) {
 	skills := []Skill{
-		{Name: "code-reviewer", Description: "Code review"},
-		{Name: "imagegen", Description: "Image gen"},
+		{
+			Name:        "code-review",
+			Description: "Review code changes.\nSecond line.",
+			Path:        `C:\Users\1\.ACTX\skills\code-review\SKILL.md`,
+			Dir:         `C:\Users\1\.ACTX\skills\code-review`,
+		},
+		{
+			Name:        "deploy",
+			Description: "Deploy the app.",
+			Path:        `C:\Users\1\.ACTX\skills\deploy\SKILL.md`,
+			Dir:         `C:\Users\1\.ACTX\skills\deploy`,
+		},
 	}
 
-	mentions := ExtractMentions("Please $code-reviewer this code", skills)
-	if len(mentions) != 1 || mentions[0] != "code-reviewer" {
-		t.Fatalf("expected [code-reviewer], got %v", mentions)
-	}
+	got := SkillsPrompt(skills)
 
-	mentions = ExtractMentions("$imagegen and $code-reviewer both", skills)
-	if len(mentions) != 2 {
-		t.Fatalf("expected 2 mentions, got %d", len(mentions))
+	for _, want := range []string{
+		"<skills_instructions>",
+		"</skills_instructions>",
+		"- code-review: Review code changes. Second line. (file: C:\\Users\\1\\.ACTX\\skills\\code-review\\SKILL.md)",
+		"- deploy: Deploy the app. (file: C:\\Users\\1\\.ACTX\\skills\\deploy\\SKILL.md)",
+		"SKILL.md",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("SkillsPrompt() missing %q\n got: %s", want, got)
+		}
 	}
-
-	// 无提及
-	mentions = ExtractMentions("no mentions here", skills)
-	if len(mentions) != 0 {
-		t.Fatalf("expected 0 mentions, got %d", len(mentions))
-	}
-}
-
-func TestInjectSkills(t *testing.T) {
-	skills := []Skill{
-		{Name: "test", Description: "Test", Content: "# Test Skill\nDo things."},
-	}
-
-	// 有提及
-	injected := InjectSkills("hello world", skills, []string{"test"})
-	if !strings.Contains(injected, "# Test Skill") {
-		t.Error("injected text should contain skill content")
-	}
-	if !strings.Contains(injected, "hello world") {
-		t.Error("injected text should contain original input")
-	}
-
-	// 无提及
-	injected = InjectSkills("hello world", skills, nil)
-	if injected != "hello world" {
-		t.Error("no mentions should return original text")
+	// Descriptions must be flattened to a single line.
+	// 描述必须压成单行。
+	if strings.Contains(got, "\nSecond line") {
+		t.Errorf("description newline not flattened:\n%s", got)
 	}
 }

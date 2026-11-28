@@ -40,6 +40,9 @@ type responsesRequest struct {
 	// Tools advertises callable functions to the model.
 	// Tools 向模型声明可调用的函数。
 	Tools []responsesTool `json:"tools,omitempty"`
+	// ToolChoice controls how the model picks tools; "auto" lets it decide.
+	// ToolChoice 控制模型如何选择工具；"auto" 由模型自行决定。
+	ToolChoice string `json:"tool_choice,omitempty"`
 	// Reasoning selects the reasoning effort when non-empty.
 	// Reasoning 非空时选择推理投入程度。
 	Reasoning *responsesReasoning `json:"reasoning,omitempty"`
@@ -52,6 +55,10 @@ type responsesRequest struct {
 // responsesReasoning 配置 Responses API 的推理投入程度。
 type responsesReasoning struct {
 	Effort string `json:"effort,omitempty"`
+	// Summary controls whether (and how) reasoning summaries are returned;
+	// "auto" lets the server decide.
+	// Summary 控制是否（以及如何）返回推理摘要；"auto" 由服务端决定。
+	Summary string `json:"summary,omitempty"`
 }
 
 // responsesItem is one input item in the /responses request body.
@@ -281,15 +288,21 @@ func (a *trailAggregator) add(evType, text string, forceBreak bool) string {
 func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model string) (<-chan ResponseEvent, error) {
 	// Build the /responses request body from the prompt.
 	// 从提示构建 /responses 请求体。
+	effort := prompt.ReasoningEffort
+	if effort == "" {
+		effort = "medium"
+	}
 	reqBody := responsesRequest{
 		Model:        model,
 		Input:        buildResponsesInput(prompt.Input),
 		Instructions: prompt.Instructions,
 		Tools:        buildResponsesTools(prompt.Tools),
-		Stream:       true,
-	}
-	if prompt.ReasoningEffort != "" {
-		reqBody.Reasoning = &responsesReasoning{Effort: prompt.ReasoningEffort}
+		ToolChoice:   "auto",
+		Reasoning: &responsesReasoning{
+			Effort:  effort,
+			Summary: "auto",
+		},
+		Stream: true,
 	}
 
 	raw, err := json.Marshal(reqBody)

@@ -155,6 +155,14 @@ type Model struct {
 	// agentRunning indicates whether the agent is processing a turn.
 	// agentRunning 指示代理是否正在处理一个轮次。
 	agentRunning bool
+	// totalInputTokens / totalOutputTokens accumulate the per-turn token
+	// usage reported by EvTokenCount over the whole session, so /status can
+	// show session totals alongside the per-turn lines.
+	// totalInputTokens / totalOutputTokens 在整个会话范围内累加
+	// EvTokenCount 上报的每轮 token 用量，供 /status 显示会话累计值，
+	// 与每轮的即时输出区分开。
+	totalInputTokens  int
+	totalOutputTokens int
 	// pendingApproval holds the approval awaiting user input, if any.
 	// pendingApproval 持有等待用户输入的批准请求（若有）。
 	pendingApproval *approvalRequest
@@ -483,13 +491,15 @@ Describe your project here.
 		if ctx != nil {
 			itemCount = ctx.Context().Len()
 		}
-		m.addMessage("system", fmt.Sprintf("Session: %s\nItems in context: %d\nModel: %s\nProvider: %s\nApproval: %s\nSandbox: %s",
+		m.addMessage("system", fmt.Sprintf("Session: %s\nItems in context: %d\nModel: %s\nProvider: %s\nApproval: %s\nSandbox: %s\nTokens (session total) - Input: %d, Output: %d",
 			m.ACTX.SessionID()[:8],
 			itemCount,
 			m.config.Model,
 			m.config.ModelProvider,
 			m.config.ApprovalPolicy,
-			m.config.SandboxPolicy))
+			m.config.SandboxPolicy,
+			m.totalInputTokens,
+			m.totalOutputTokens))
 
 	case "/approvals":
 		if len(parts) < 2 {
@@ -508,6 +518,10 @@ Describe your project here.
 	case "/new":
 		m.messages = nil
 		m.currentAgentText.Reset()
+		// Reset session token totals for the fresh session.
+		// 新会话重置 token 累计值。
+		m.totalInputTokens = 0
+		m.totalOutputTokens = 0
 		// Compact the context to start fresh
 		// 压缩上下文以重新开始
 		m.ACTX.Submit(protocol.NewCompactOp(true))
@@ -662,7 +676,15 @@ func (m *Model) handleEvent(ev protocol.Event) (tea.Model, tea.Cmd) {
 		return m, m.pollEvents()
 
 	case protocol.EvTokenCount:
-		m.addMessage("system", fmt.Sprintf("Tokens - Input: %d, Output: %d", msg.InputTokens, msg.OutputTokens))
+		// Accumulate first so the combined line reports up-to-date totals.
+		// 先累加，保证合并输出中的累计值是最新的。
+		m.totalInputTokens += msg.InputTokens
+		m.totalOutputTokens += msg.OutputTokens
+		// Single line showing this turn's usage and the session total.
+		// 单行同时展示本轮用量与会话累计。
+		m.addMessage("system", fmt.Sprintf("Tokens (this turn) - In: %d, Out: %d | Session total - In: %d, Out: %d",
+			msg.InputTokens, msg.OutputTokens,
+			m.totalInputTokens, m.totalOutputTokens))
 		return m, m.pollEvents()
 
 	case protocol.EvTurnComplete:

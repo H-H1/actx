@@ -175,3 +175,33 @@ func InjectSkills(text string, skills []Skill, mentioned []string) string {
 	b.WriteString(text)
 	return b.String()
 }
+
+// SkillsPrompt renders the skill catalog as a <skills_instructions> prompt
+// section in the Codex style: the model sees each skill's name, description,
+// and the absolute path of its SKILL.md, and reads the file itself (via the
+// shell tool) when a skill applies — progressive disclosure. Returns an empty
+// string when there are no skills so callers can skip the section entirely.
+// SkillsPrompt 以 Codex 风格渲染技能清单提示词段 <skills_instructions>：
+// 模型能看到每个技能的名称、描述与 SKILL.md 绝对路径，任务匹配时自行用
+// shell 工具读取该文件（渐进式披露）。无技能时返回空字符串，调用方可
+// 跳过该段。
+func SkillsPrompt(skills []Skill) string {
+	if len(skills) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("<skills_instructions>\n")
+	b.WriteString("## Skills\n")
+	b.WriteString("A skill is a set of local instructions to follow that is stored in a SKILL.md file. Below is the list of skills available in this session. Each entry includes a name, a description, and the absolute path of its SKILL.md.\n")
+	b.WriteString("- Trigger rules: if the user names a skill (with $SkillName or plain text) OR the task clearly matches a skill's description, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n")
+	b.WriteString("- How to use: before taking task actions, open and read the listed SKILL.md completely (e.g. with Get-Content). Resolve relative paths in the skill against the directory containing that SKILL.md. Prefer running scripts referenced by the skill instead of retyping them; reuse assets/templates instead of recreating them.\n")
+	b.WriteString("- Missing/blocked: if a named skill is not in the list or its file cannot be read, say so briefly and continue with the best fallback.\n")
+	b.WriteString("### Available skills\n")
+	for _, s := range skills {
+		desc := strings.ReplaceAll(s.Description, "\n", " ")
+		b.WriteString(fmt.Sprintf("- %s: %s (file: %s)\n", s.Name, desc, s.Path))
+	}
+	b.WriteString("</skills_instructions>")
+	return b.String()
+}

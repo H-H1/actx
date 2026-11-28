@@ -755,6 +755,14 @@ func buildChatMessages(items []protocol.ResponseItem, instructions string) []cha
 		case item.IsMessage():
 			text := item.GetText()
 			b, _ := json.Marshal(text)
+			// Chat Completions has no "developer" role: map it to "system"
+			// (the developer message is advisory context, same semantics).
+			// Chat Completions 没有 "developer" 角色：映射为 "system"
+			// （developer 消息是建议性上下文，语义相同）。
+			role := item.Role
+			if role == "developer" {
+				role = "system"
+			}
 			// Only assistant messages can carry reasoning_content back to
 			// the API. User messages must never carry it (the API would
 			// reject a user role with reasoning_content). If reasoning was
@@ -764,12 +772,12 @@ func buildChatMessages(items []protocol.ResponseItem, instructions string) []cha
 			// 消息绝不能携带 reasoning_content（API 会拒绝带 reasoning_content
 			// 的 user 角色）。如果推理待处理但下一条是 user 消息，先把它作为
 			// 独立的 assistant 消息刷出。
-			if item.Role == "user" {
+			if role == "user" {
 				flushPendingReasoning()
-				msgs = append(msgs, chatMessage{Role: item.Role, Content: b})
+				msgs = append(msgs, chatMessage{Role: role, Content: b})
 			} else {
 				msgs = append(msgs, chatMessage{
-					Role:             item.Role,
+					Role:             role,
 					Content:          b,
 					ReasoningContent: pendingReasoning,
 				})

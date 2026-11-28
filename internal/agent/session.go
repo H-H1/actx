@@ -12,6 +12,7 @@ import (
 	"github.com/H-H1/actx/internal/config"
 	"github.com/H-H1/actx/internal/model"
 	"github.com/H-H1/actx/internal/protocol"
+	"github.com/H-H1/actx/internal/skills"
 	"github.com/H-H1/actx/internal/tools"
 )
 
@@ -93,6 +94,11 @@ type Session struct {
 	// context 管理对话历史（[]ResponseItem），支持追加/压缩/回滚；
 	// 其首项是由 BaseInstructions 构建的 system 消息。
 	context *ContextManager
+	// skills holds the skills loaded from ACTXHome at spawn time; their
+	// catalog is rendered into the system prompt via SkillsPrompt.
+	// skills 保存启动时从 ACTXHome 加载的技能；其清单通过
+	// SkillsPrompt 渲染进系统提示词。
+	skills []skills.Skill
 
 	// mu guards turnCancel below: the submission loop writes it at turn
 	// start/end while handleInterrupt may call cancelTurn concurrently.
@@ -261,6 +267,17 @@ func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, sub
 		specs := s.registry.Specs()
 		instructions := s.config.BaseInstructions + "\n\n" + platformInstructions() + "\n\n" + s.config.UserInstructions
 
+		// Skills catalog goes into the input array as a standalone
+		// developer-role message (Codex style), NOT into instructions.
+		// 技能清单以独立的 developer 角色消息放入 input 数组
+		// （Codex 风格），而不是拼进 instructions。
+		input := s.context.Items()
+		if sp := skills.SkillsPrompt(s.skills); sp != "" {
+			dev := protocol.NewUserMessage(sp)
+			dev.Role = "developer"
+			input = append([]protocol.ResponseItem{dev}, input...)
+		}
+
 		var apiTools []model.ToolSpec
 		if s.config.ToolsMode == "prompt" {
 			// 提示词模式：不发送 tools 参数，改为注入工具描述到系统提示词。
@@ -270,7 +287,7 @@ func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, sub
 		}
 
 		prompt := model.Prompt{
-			Input:        s.context.Items(),
+			Input:        input,
 			Tools:        apiTools,
 			Instructions: instructions,
 			Model:        s.config.Model,
