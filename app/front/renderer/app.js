@@ -1,0 +1,1190 @@
+// ACTX Electron renderer — UI state machine driving the app-server bridge.
+// 协议要点: initialize -> initialized -> newConversation -> sendUserTurn,
+// 通知序列 turn/start -> item/started|completed -> turn/completed,
+// 审批请求 execCommandApproval / applyPatchApproval 需回 {id, result:{decision}}.
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+/* ---------------- minimal markdown renderer ----------------
+   Dependency-free, escape-first (XSS safe): input is fully escaped
+   before inline/block transforms run. Supports: fenced code blocks,
+   headings, bold/italic/strikethrough, inline code, links, images,
+   unordered/ordered/task lists, blockquotes, tables, hr.
+   无依赖 Markdown 渲染：先整体转义再做结构变换，天然防注入。
+   支持围栏代码块、标题、粗斜体删除线、行内代码、链接图片、
+   有序/无序/任务列表、引用块、表格、分隔线。 */
+function mdInline(s) {
+  return s
+    .replace(/`([^`]+)`/g, (_, c) => '<code>' + c + '</code>')
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, '<img alt="$1" src="$2">')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" title="$2">$1</a>')
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>');
+}
+
+function mdToHtml(src) {
+  const lines = String(src == null ? '' : src).replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  let listStack = []; // 'ul' | 'ol' | 'blockquote'
+
+  const closeLists = () => { while (listStack.length) out.push('</' + listStack.pop() + '>'); };
+  const openList = (tag) => {
+    if (listStack[listStack.length - 1] !== tag) {
+      if (listStack.length && listStack[listStack.length - 1] !== 'blockquote') closeLists();
+      if (!listStack.length || listStack[listStack.length - 1] === 'blockquote') { out.push('<' + tag + '>'); listStack.push(tag); }
+      else { out.push('<' + tag + '>'); listStack.push(tag); }
+    }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // fenced code block
+    const fence = line.match(/^```(\w*)\s*$/);
+    if (fence) {
+      closeLists();
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
+      i++; // skip closing fence
+      out.push('<pre class="md-code"><code>' + esc(buf.join('\n')) + '</code></pre>');
+      continue;
+    }
+
+    // heading
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if (h) {
+      closeLists();
+      const level = h[1].length;
+      out.push('<h' + level + '>' + mdInline(esc(h[2])) + '</h' + level + '>');
+      i++; continue;
+    }
+
+    // hr
+    if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) {
+      closeLists(); out.push('<hr>'); i++; continue;
+    }
+
+    // table: |a|b| then |---|---|
+    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      closeLists();
+      const cells = (l) => l.trim().replace(/^\||\|$/g, '').split('|').map((c) => mdInline(esc(c.trim())));
+      const head = cells(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { rows.push(cells(lines[i])); i++; }
+      out.push('<table><thead><tr>' + head.map((c) => '<th>' + c + '</th>').join('') + '</tr></thead><tbody>' +
+        rows.map((r) => '<tr>' + r.map((c) => '<td>' + c + '</td>').join('') + '</tr>').join('') + '</tbody></table>');
+      continue;
+    }
+
+    // blockquote
+    const bq = line.match(/^\s*>\s?(.*)$/);
+    if (bq) {
+      if (listStack[listStack.length - 1] !== 'blockquote') { closeLists(); out.push('<blockquote>'); listStack.push('blockquote'); }
+      out.push('<p>' + mdInline(esc(bq[1])) + '</p>');
+      i++; continue;
+    }
+
+    // list item (- / * / 1. / - [ ])
+    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      const tag = ul ? 'ul' : 'ol';
+      let content = (ul || ol)[1];
+      let check = '';
+      const task = content.match(/^\[([ xX])\]\s+(.*)$/);
+      if (task && tag === 'ul') {
+        check = '<input type="checkbox" disabled' + (task[1] !== ' ' ? ' checked' : '') + '>';
+        content = task[2];
+      }
+      openList(tag);
+      out.push('<li>' + check + mdInline(esc(content)) + '</li>');
+      i++; continue;
+    }
+
+    // blank line
+    if (!line.trim()) { closeLists(); i++; continue; }
+
+    // paragraph: consume consecutive plain lines
+    closeLists();
+    const buf = [line];
+    i++;
+    while (
+      i < lines.length && lines[i].trim() &&
+      !/^```/.test(lines[i]) && !/^(#{1,6})\s/.test(lines[i]) &&
+      !/^\s*[-*+]\s/.test(lines[i]) && !/^\s*\d+[.)]\s/.test(lines[i]) &&
+      !/^\s*>/.test(lines[i]) && !/^\s*\|/.test(lines[i])
+    ) { buf.push(lines[i]); i++; }
+    out.push('<p>' + mdInline(esc(buf.join('\n'))).replace(/\n/g, '<br>') + '</p>');
+  }
+  closeLists();
+  return out.join('\n');
+}
+
+function renderMarkdown(container, text) {
+  container.classList.add('md');
+  container.innerHTML = mdToHtml(text);
+  // Only allow http(s) links to open externally via the main process.
+  // 仅放行 http(s) 链接，经主进程用系统浏览器打开。
+  container.querySelectorAll('a').forEach((a) => {
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      const href = a.getAttribute('href') || '';
+      if (/^https?:\/\//.test(href) && actx.window && actx.window.openExternal) actx.window.openExternal(href);
+    });
+  });
+  // Block non-protocol images (CSP already limits to self/data:, belt & braces).
+  container.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') || '';
+    if (!/^(https?:|data:)/.test(src)) img.remove();
+  });
+}
+
+const state = {
+  ready: false,          // initialize handshake done
+  repoRoot: null,       // actx.exe working dir; fallback cwd for workspaces without a path
+  workspace: null,      // active cwd passed to newConversation
+  workspaceName: null,  // active workspace name ('' = default repo root)
+  conversationId: null, // active conversation
+  busy: false,          // a turn is in progress
+  autoApprove: 'ask',   // UI-only approval mode state
+  // Global conversation settings fed into newConversation; the workspace
+  // entry's fields take precedence when set.
+  // 传入 newConversation 的全局会话设置；工作区条目里的同名字段优先。
+  settings: { model: '', approval: 'on-request', sandbox: '' },
+  modelList: [],        // model/list 结果（当前供应商的模型）
+  itemEls: new Map(),   // itemId -> card element (started -> completed updates)
+};
+
+/* ---------------- theme (follow system / dark / light) ----------------
+   Default is "system"; the view menu cycles system -> dark -> light and
+   persists the choice in localStorage via <html data-theme>.
+   主题默认跟随系统；视图菜单按 跟随系统 -> 高压黑 -> 高雅白 循环，
+   选择记忆在 localStorage，并通过 <html data-theme> 生效。 */
+const THEME_KEY = 'actx-theme';
+const THEME_CYCLE = ['system', 'dark', 'light'];
+const THEME_LABEL = { system: '跟随系统', dark: '高压黑', light: '高雅白' };
+
+function currentTheme() {
+  return localStorage.getItem(THEME_KEY) || 'system';
+}
+
+function applyTheme(mode) {
+  if (mode === 'system') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = mode;
+  localStorage.setItem(THEME_KEY, mode);
+  $('menu-theme').textContent = '切换主题（' + THEME_LABEL[mode] + '）';
+}
+
+function cycleTheme() {
+  const next = THEME_CYCLE[(THEME_CYCLE.indexOf(currentTheme()) + 1) % THEME_CYCLE.length];
+  applyTheme(next);
+  toast('主题：' + THEME_LABEL[next]);
+}
+
+/* ---------------- generic UI helpers ---------------- */
+
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+function showErrorBar(msg) {
+  const el = $('error-bar');
+  el.textContent = msg;
+  el.classList.add('show');
+}
+
+function hideErrorBar() {
+  $('error-bar').classList.remove('show');
+}
+
+function scrollBottom() {
+  const el = $('chat-scroll');
+  el.scrollTop = el.scrollHeight;
+}
+
+function addSystemNote(text) {
+  const div = document.createElement('div');
+  div.className = 'msg sys';
+  const span = document.createElement('span');
+  span.textContent = text;
+  div.appendChild(span);
+  $('messages').appendChild(div);
+  scrollBottom();
+}
+
+function clearMessages() {
+  $('messages').innerHTML = '';
+  state.itemEls.clear();
+}
+
+function setBusyUI(busy) {
+  state.busy = busy;
+  $('btn-send').classList.toggle('stop', busy);
+  $('btn-send').title = busy ? '停止当前任务' : '发送（Enter）';
+  $('icon-send').classList.toggle('hidden', busy);
+  $('icon-stop').classList.toggle('hidden', !busy);
+  $('typing').classList.toggle('show', busy);
+}
+
+/* ---------------- message rendering ---------------- */
+
+function appendUserMessage(text) {
+  const div = document.createElement('div');
+  div.className = 'msg user';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = text;
+  div.appendChild(bubble);
+  $('messages').appendChild(div);
+  scrollBottom();
+  persistMessages();
+}
+
+function appendAgentMessage(text) {
+  const div = document.createElement('div');
+  div.className = 'msg agent';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  renderMarkdown(bubble, text);
+  div.appendChild(bubble);
+  $('messages').appendChild(div);
+  scrollBottom();
+}
+
+function appendReasoning(text) {
+  const details = document.createElement('details');
+  details.className = 'msg reasoning';
+  const summary = document.createElement('summary');
+  summary.textContent = '思考过程（点击展开）';
+  const body = document.createElement('div');
+  body.className = 'r-body';
+  renderMarkdown(body, text);
+  details.appendChild(summary);
+  details.appendChild(body);
+  $('messages').appendChild(details);
+  scrollBottom();
+}
+
+function startCard(item, title) {
+  const el = document.createElement('div');
+  el.className = 'msg card';
+  el.innerHTML =
+    '<div class="card-head"><span class="card-title"></span><span class="chip in-progress">运行中</span></div>' +
+    '<pre class="card-cmd"></pre><pre class="card-output"></pre><div class="card-meta"></div>';
+  el.querySelector('.card-title').textContent = title;
+  $('messages').appendChild(el);
+  state.itemEls.set(item.id, el);
+  scrollBottom();
+  return el;
+}
+
+function setChip(el, type, label) {
+  const chip = el.querySelector('.chip');
+  if (!chip) return;
+  chip.className = 'chip ' + type;
+  chip.textContent = label;
+}
+
+function startCommandItem(item) {
+  const el = startCard(item, '命令执行');
+  el.querySelector('.card-cmd').textContent = (item.command || []).join(' ');
+}
+
+function completeCommandItem(item) {
+  let el = state.itemEls.get(item.id);
+  if (!el) { startCommandItem(item); el = state.itemEls.get(item.id); }
+  el.querySelector('.card-output').textContent = item.aggregatedOutput || '';
+  const statusType = (item.status && item.status.type) || (item.exitCode === 0 ? 'completed' : 'failed');
+  if (statusType === 'failed') setChip(el, 'failed', '失败');
+  else setChip(el, 'completed', '已完成');
+  el.querySelector('.card-meta').textContent = '退出码 ' + (item.exitCode == null ? '-' : item.exitCode);
+}
+
+function startFileItem(item) {
+  const el = startCard(item, '文件变更');
+  el.querySelector('.card-cmd').textContent = '补丁准备中…';
+}
+
+function completeFileItem(item) {
+  let el = state.itemEls.get(item.id);
+  if (!el) { startFileItem(item); el = state.itemEls.get(item.id); }
+  const changes = item.changes || [];
+  el.querySelector('.card-cmd').textContent = changes.length
+    ? changes.map((c) => (c.kind === 'remove' ? '删除 ' : '新增 ') + c.path).join('\n')
+    : '文件已更新';
+  el.querySelector('.card-output').textContent = item.aggregatedOutput || '';
+  const statusType = (item.status && item.status.type) || 'completed';
+  setChip(el, statusType === 'failed' ? 'failed' : 'completed', statusType === 'failed' ? '失败' : '已完成');
+}
+
+/* ---------------- tool call cards (web_search / web_fetch 等) ----------------
+   纵向折叠卡片：折叠时仅一行（图标 + function_call + 工具名 + 状态），
+   点击头部展开；参数与结果各自分区，超长内容默认收起（渐隐截断），
+   可单独展开/收起。 */
+
+// Pretty-print the raw JSON arguments; fall back to the raw string.
+// 美化原始 JSON 参数；解析失败时回退为原始字符串。
+function formatToolArgs(raw) {
+  try { return JSON.stringify(JSON.parse(raw), null, 2); } catch (e) { return raw || ''; }
+}
+
+// Clamp height (px) beyond which a section offers an expand toggle.
+// 超过该高度（px）的分区才提供展开按钮。
+const TOOL_CLAMP = 140;
+
+function startToolCallItem(item) {
+  const el = document.createElement('div');
+  el.className = 'msg tool-call folded';
+  el.innerHTML =
+    '<div class="tc-head" title="点击展开/收起">' +
+      '<span class="tc-glyph">ƒ</span>' +
+      '<span class="tc-label">function_call</span>' +
+      '<span class="tc-tool"></span>' +
+      '<span class="chip in-progress">运行中</span>' +
+      '<span class="tc-arrow">▾</span>' +
+    '</div>' +
+    '<div class="tc-body">' +
+      '<div class="tc-sec" data-sec="args">' +
+        '<div class="tc-sec-head"><span class="tc-sec-title">参数</span>' +
+        '<button class="tc-toggle" type="button"></button></div>' +
+        '<pre class="tc-pre"></pre>' +
+      '</div>' +
+      '<div class="tc-sec tc-empty" data-sec="output">' +
+        '<div class="tc-sec-head"><span class="tc-sec-title">结果</span>' +
+        '<button class="tc-toggle" type="button"></button></div>' +
+        '<pre class="tc-pre"></pre>' +
+      '</div>' +
+    '</div>';
+  el.querySelector('.tc-tool').textContent = item.tool || '';
+  el.querySelector('[data-sec="args"] .tc-pre').textContent = formatToolArgs(item.arguments);
+  $('messages').appendChild(el);
+  state.itemEls.set(item.id, el);
+  scrollBottom();
+  return el;
+}
+
+function completeToolCallItem(item) {
+  let el = state.itemEls.get(item.id);
+  if (!el) el = startToolCallItem(item);
+  const sec = el.querySelector('[data-sec="output"]');
+  sec.querySelector('.tc-pre').textContent = item.output || '';
+  sec.classList.toggle('tc-empty', !item.output);
+  const statusType = (item.status && item.status.type) || item.status || 'completed';
+  setChip(el, statusType === 'failed' ? 'failed' : 'completed', statusType === 'failed' ? '失败' : '已完成');
+  if (!el.classList.contains('folded')) refreshToolClamps(el);
+  scrollBottom();
+}
+
+// Show per-section expand/collapse only when the content actually overflows.
+// 仅当内容真实溢出时才显示分区的展开/收起按钮。
+function refreshToolClamps(el) {
+  el.querySelectorAll('.tc-sec').forEach((sec) => {
+    const pre = sec.querySelector('.tc-pre');
+    const btn = sec.querySelector('.tc-toggle');
+    if (sec.classList.contains('open')) {
+      pre.classList.remove('tc-clamped');
+      btn.textContent = '收起';
+      btn.classList.remove('hidden');
+      return;
+    }
+    const overflow = pre.scrollHeight > TOOL_CLAMP + 12;
+    pre.classList.toggle('tc-clamped', overflow);
+    btn.textContent = overflow ? '展开' : '';
+    btn.classList.toggle('hidden', !overflow);
+  });
+}
+
+// Tool-call card interactions use EVENT DELEGATION on #messages (bound once
+// in init): per-card listeners die when the message HTML is replaced by
+// restoreMessages(), which is exactly why the fold/expand buttons "stopped
+// working" after a workspace/conversation switch.
+// 工具调用卡片的交互通过 #messages 上的事件委托实现（init 时绑定一次）：
+// restoreMessages() 用 innerHTML 整体替换消息后，按卡片绑定的监听器会全部
+// 丢失——这正是切换工作区/会话后展开按钮失灵的原因。
+function bindMessagesDelegation() {
+  $('messages').addEventListener('click', (e) => {
+    const card = e.target.closest('.tool-call');
+    if (!card || !$('messages').contains(card)) return;
+    // Per-section 展开/收起.
+    const toggle = e.target.closest('.tc-toggle');
+    if (toggle) {
+      toggle.closest('.tc-sec').classList.toggle('open');
+      refreshToolClamps(card);
+      return;
+    }
+    // Header click folds/unfolds the whole card.
+    // 点击头部折叠/展开整张卡片。
+    if (e.target.closest('.tc-head')) {
+      card.classList.toggle('folded');
+      if (!card.classList.contains('folded')) refreshToolClamps(card);
+    }
+  });
+}
+
+/* ---------------- approval cards ---------------- */
+
+function showApprovalCard(msg) {
+  const p = msg.params || {};
+  const isPatch = msg.method === 'applyPatchApproval';
+  const el = document.createElement('div');
+  el.className = 'msg card approval-card';
+  let body = '';
+  if (isPatch) {
+    const entries = Object.entries(p.fileChanges || {});
+    const listing = entries.map(([fp, c]) => (c && c.changeKind === 'remove' ? '删除 ' : '新增 ') + fp).join('\n');
+    const diffs = entries.map(([, c]) => (c && c.diff) || '').join('\n').slice(0, 2000);
+    body = '<pre class="card-cmd">' + esc(listing || '(无文件)') + '</pre>' +
+      '<pre class="card-output">' + esc(diffs) + '</pre>';
+  } else {
+    body = '<pre class="card-cmd">' + esc((p.command || []).join(' ')) + '</pre>' +
+      (p.cwd ? '<div class="card-meta">' + esc(p.cwd) + '</div>' : '');
+  }
+  el.innerHTML = '<div class="card-head"><span class="card-title"></span><span class="chip pending">待审批</span></div>' +
+    body + '<div class="approval-actions"><button class="btn-accept">允许</button><button class="btn-decline">拒绝</button></div>';
+  el.querySelector('.card-title').textContent = isPatch ? '补丁应用审批' : '命令执行审批';
+  $('messages').appendChild(el);
+  scrollBottom();
+  el.querySelector('.btn-accept').addEventListener('click', () => resolveApproval(el, msg.id, 'accept'));
+  el.querySelector('.btn-decline').addEventListener('click', () => resolveApproval(el, msg.id, 'decline'));
+}
+
+function resolveApproval(el, id, decision) {
+  actx.rpc.respond(id, { decision });
+  const actions = el.querySelector('.approval-actions');
+  if (actions) actions.remove();
+  setChip(el, decision === 'accept' ? 'completed' : 'failed', decision === 'accept' ? '已允许' : '已拒绝');
+}
+
+/* ---------------- server notification dispatch ---------------- */
+
+function handleNotification(msg) {
+  const params = msg.params || {};
+  switch (msg.method) {
+    case 'turn/start':
+      if (params.conversationId === state.conversationId) {
+        setBusyUI(true);
+      }
+      break;
+    case 'item/started':
+      handleItem(params, false);
+      break;
+    case 'item/completed':
+      handleItem(params, true);
+      break;
+    case 'turn/completed':
+      if (params.conversationId === state.conversationId) {
+        setBusyUI(false);
+        persistMessages();
+      }
+      break;
+    case 'turn/failed':
+      showErrorBar('任务失败：' + ((params.error && params.error.message) || '未知错误'));
+      if (params.conversationId === state.conversationId) {
+        setBusyUI(false);
+        persistMessages();
+      }
+      break;
+    case 'turn/aborted':
+      addSystemNote('任务已中断' + (params.reason ? '（' + params.reason + '）' : ''));
+      if (params.conversationId === state.conversationId) {
+        setBusyUI(false);
+        persistMessages();
+      }
+      break;
+    case 'error':
+      showErrorBar(params.message || '服务端错误');
+      break;
+    case 'execCommandApproval':
+    case 'applyPatchApproval':
+      showApprovalCard(msg);
+      break;
+    default:
+      break; // unknown notifications are ignored
+  }
+}
+
+function handleItem(params, completed) {
+  if (params.conversationId !== state.conversationId) return;
+  const item = params.item || {};
+  if (item.type === 'agentMessage') {
+    if (completed) appendAgentMessage(item.text || '');
+  } else if (item.type === 'agentReasoning') {
+    if (completed) appendReasoning(item.text || '');
+  } else if (item.type === 'commandExecution') {
+    if (completed) completeCommandItem(item);
+    else startCommandItem(item);
+  } else if (item.type === 'fileChange') {
+    if (completed) completeFileItem(item);
+    else startFileItem(item);
+  } else if (item.type === 'toolCall') {
+    if (completed) completeToolCallItem(item);
+    else startToolCallItem(item);
+  }
+}
+
+/* ---------------- conversation & turn control ---------------- */
+
+async function createConversation() {
+  // Assemble newConversation params: the workspace entry's per-workspace
+  // settings win over the global dropdown selections.
+  // 组装 newConversation 参数：工作区级设置优先于全局下拉选择。
+  const ws = loadWorkspaces().find((w) => w.name === state.workspaceName) || null;
+  const params = { cwd: state.workspace };
+  const model = (ws && ws.model) || state.settings.model;
+  if (model) params.model = model;
+  if (ws && ws.instructions) params.instructions = ws.instructions;
+  // 审批策略与沙箱不再由会话请求传入：它们是「模型管理」里按供应商
+  // 配置、存 providers.json，随激活供应商在服务端生效。
+  const res = await actx.rpc.request('newConversation', params);
+  state.conversationId = res.conversationId;
+  // Bind the backend conversationId back onto the workspace; it keys the
+  // workspace's persisted messages.
+  // 后端返回的 conversationId 回写到工作区，作为其消息存档的唯一 key。
+  if (ws) {
+    const list = loadWorkspaces();
+    const entry = list.find((w) => w.name === state.workspaceName);
+    if (entry) { entry.conversationId = res.conversationId; saveWorkspaces(list); }
+  }
+  return res;
+}
+
+async function startNewTask() {
+  if (state.busy) { toast('请先停止当前任务'); return; }
+  if (!state.ready) { toast('正在连接 app-server…'); return; }
+  hideErrorBar();
+  persistMessages(); // 换新会话前，把当前消息存回它的 conversationId
+  clearMessages();
+  state.conversationId = null;
+  try {
+    await createConversation();
+    toast('已创建新任务');
+  } catch (err) {
+    state.conversationId = null;
+    showErrorBar('创建会话失败：' + err.message + '（如未配置 API Key，请先运行 actx login）');
+  }
+}
+
+async function handleSend() {
+  if (!state.ready) { toast('正在连接 app-server…'); return; }
+  if (state.busy) { toast('当前任务进行中，可点击停止按钮中断'); return; }
+  const input = $('prompt-input');
+  const text = input.value.trim();
+  if (!text) return;
+  if (!state.conversationId) {
+    try {
+      await createConversation();
+    } catch (err) {
+      showErrorBar('创建会话失败：' + err.message + '（如未配置 API Key，请先运行 actx login）');
+      return;
+    }
+  }
+  appendUserMessage(text);
+  input.value = '';
+  autoResize();
+  hideErrorBar();
+  try {
+    await sendTurn(text);
+  } catch (err) {
+    showErrorBar('发送失败：' + err.message);
+  }
+}
+
+// Send one user turn; if the thread died with the previous app-server
+// process (thread not found), transparently open a fresh conversation and
+// retry once. Threads live in the app-server's memory only — after a
+// restart the persisted conversationId points at nothing.
+// 发送一条用户消息；若线程已随上次 app-server 进程消失（thread not
+// found），自动重开会话并重发一次。线程只存在于 app-server 内存中，
+// 重启后持久化的 conversationId 指向的线程已不存在。
+async function sendTurn(text) {
+  const payload = { items: [{ type: 'text', text }] };
+  try {
+    await actx.rpc.request('sendUserTurn', { conversationId: state.conversationId, ...payload });
+    return;
+  } catch (err) {
+    if (!/thread not found/i.test(err.message)) throw err;
+  }
+  addSystemNote('原会话已失效（app-server 已重启），已自动开启新会话');
+  state.conversationId = null;
+  await createConversation();
+  await actx.rpc.request('sendUserTurn', { conversationId: state.conversationId, ...payload });
+}
+
+async function handleStop() {
+  if (!state.busy || !state.conversationId) return;
+  try {
+    await actx.rpc.request('interruptConversation', { conversationId: state.conversationId });
+    addSystemNote('正在停止当前任务…');
+  } catch (err) {
+    toast('停止失败：' + err.message);
+  }
+}
+
+async function loadModels() {
+  try {
+    const res = await actx.rpc.request('model/list', {});
+    state.modelList = (res.data || []).map((m) => m.id);
+    const cur = state.modelList.includes(state.settings.model)
+      ? state.settings.model
+      : state.modelList[0];
+    state.settings.model = cur || '';
+    updateModelBtn();
+  } catch (err) {
+    state.modelList = [];
+    updateModelBtn('（加载失败）');
+  }
+}
+
+function updateModelBtn(fallback) {
+  $('model-btn-label').textContent = state.settings.model || fallback || '选择模型';
+}
+
+/* ---------------- 模型选择面板 + 模型管理 ----------------
+   面板列出当前启用供应商的模型；「模型管理」弹窗可添加/切换
+   国内外主流 OpenAI 兼容供应商并填 API Key（存本机 providers.json）。 */
+
+let mpSelected = null; // 模型管理弹窗中当前选中的供应商
+let mpProviders = [];  // 当前弹窗加载的供应商列表
+
+function toggleModelPanel(force) {
+  const panel = $('model-panel');
+  const show = force !== undefined ? force : panel.classList.contains('hidden');
+  if (!show) { panel.classList.add('hidden'); return; }
+  renderModelItems();
+  panel.classList.remove('hidden');
+  const btn = $('model-btn').getBoundingClientRect();
+  panel.style.visibility = 'hidden';
+  panel.style.top = '0';
+  panel.style.left = '0';
+  requestAnimationFrame(() => {
+    const pw = panel.offsetWidth, ph = panel.offsetHeight;
+    panel.style.top = Math.max(8, btn.top - ph - 8) + 'px';
+    panel.style.left = Math.min(btn.right - pw, window.innerWidth - pw - 8) + 'px';
+    panel.style.visibility = 'visible';
+  });
+}
+
+function renderModelItems() {
+  const box = $('model-items');
+  box.innerHTML = '';
+  state.modelList.forEach((id) => {
+    const item = document.createElement('div');
+    item.className = 'model-item';
+    const name = document.createElement('span');
+    name.textContent = id;
+    item.appendChild(name);
+    if (id === state.settings.model) {
+      const cur = document.createElement('span');
+      cur.className = 'mi-current';
+      cur.textContent = '当前';
+      item.appendChild(cur);
+    }
+    item.addEventListener('click', () => {
+      state.settings.model = id;
+      updateModelBtn();
+      toggleModelPanel(false);
+      toast('新会话使用模型 ' + id);
+    });
+    box.appendChild(item);
+  });
+}
+
+async function openModelMgr() {
+  toggleModelPanel(false);
+  mpSelected = null;
+  let providers;
+  try {
+    const res = await actx.rpc.request('modelProvider/list', {});
+    providers = res.providers || [];
+  } catch (err) {
+    toast('加载供应商失败：' + err.message);
+    return;
+  }
+  renderProviderSelect(providers);
+  $('mp-modal').classList.remove('hidden');
+}
+
+// 厂商用下拉框选择，选项文字带配置状态；选中即把该厂商的配置填进表单。
+function renderProviderSelect(providers) {
+  mpProviders = providers;
+  const sel = $('mp-provider');
+  sel.innerHTML = '';
+  providers.forEach((p) => {
+    const opt = document.createElement('option');
+    opt.value = p.name;
+    const status = p.active ? '（使用中）' : (p.hasKey ? '（已配置）' : '');
+    opt.textContent = p.label + status;
+    sel.appendChild(opt);
+  });
+  // 默认选中「使用中」的厂商，否则第一个。
+  const active = providers.find((p) => p.active);
+  const initial = active || providers[0];
+  if (initial) selectProvider(initial);
+}
+
+function selectProvider(p) {
+  mpSelected = p.name;
+  $('mp-provider').value = p.name;
+  $('mp-key').value = '';
+  $('mp-baseurl').value = p.baseUrl || '';
+  $('mp-model').value = (p.models && p.models[0]) || '';
+  $('mp-approval').value = p.approvalPolicy || 'on-request';
+  $('mp-sandbox').value = p.sandboxPolicy || 'workspace-write';
+  $('mp-extra').value = p.extraParams ? JSON.stringify(p.extraParams) : '';
+  $('mp-effort').value = p.reasoningEffort || '';
+  $('mp-summary').value = p.reasoningSummary || '';
+  if (p.console) $('mp-key').placeholder = '粘贴 API Key（' + p.console + ' 获取）';
+}
+
+async function saveModelProvider() {
+  if (!mpSelected) { toast('请先选择供应商'); return; }
+  // 推理参数：必须为 JSON 对象；留空则不修改已保存的值。
+  let extra;
+  const extraText = $('mp-extra').value.trim();
+  if (extraText) {
+    try {
+      extra = JSON.parse(extraText);
+      if (typeof extra !== 'object' || Array.isArray(extra) || extra === null) throw new Error('not an object');
+    } catch (err) {
+      toast('推理参数必须是 JSON 对象，例如 {"reasoning": {"enabled": true}}');
+      return;
+    }
+  }
+  const params = {
+    provider: mpSelected,
+    baseUrl: $('mp-baseurl').value.trim(),
+    model: $('mp-model').value.trim(),
+    apiKey: $('mp-key').value.trim(),
+    approvalPolicy: $('mp-approval').value,
+    sandboxPolicy: $('mp-sandbox').value,
+    reasoningEffort: $('mp-effort').value,
+    reasoningSummary: $('mp-summary').value,
+    activate: true,
+  };
+  if (extra) params.extraParams = extra;
+  try {
+    const res = await actx.rpc.request('modelProvider/save', params);
+    $('mp-modal').classList.add('hidden');
+    state.settings.model = res.model || state.settings.model;
+    updateModelBtn();
+    await loadModels();
+    toast('已启用 ' + mpSelected + '（' + state.settings.model + '），新会话生效');
+  } catch (err) {
+    toast('保存失败：' + err.message);
+  }
+}
+
+function bindModelUI() {
+  $('model-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleModelPanel();
+  });
+  $('open-model-mgr').addEventListener('click', (e) => {
+    e.stopPropagation();
+    openModelMgr();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#model-panel') && !e.target.closest('#model-btn')) toggleModelPanel(false);
+  });
+  $('mp-close').addEventListener('click', () => $('mp-modal').classList.add('hidden'));
+  $('mp-cancel').addEventListener('click', () => $('mp-modal').classList.add('hidden'));
+  $('mp-provider').addEventListener('change', (e) => {
+    const p = mpProviders.find((x) => x.name === e.target.value);
+    if (p) selectProvider(p);
+  });
+  $('mp-modal').addEventListener('click', (e) => {
+    if (e.target === $('mp-modal')) $('mp-modal').classList.add('hidden');
+  });
+  $('mp-save').addEventListener('click', saveModelProvider);
+}
+
+/* ---------------- UI bindings ---------------- */
+
+function bindTitlebar() {
+  $('btn-min').addEventListener('click', () => actx.window.minimize());
+  $('btn-max').addEventListener('click', () => actx.window.maximize());
+  $('btn-close').addEventListener('click', () => actx.window.close());
+  actx.window.onMaximized((maxed) => {
+    $('icon-max').classList.toggle('hidden', maxed);
+    $('icon-restore').classList.toggle('hidden', !maxed);
+  });
+
+  document.querySelectorAll('.tb-menu').forEach((menu) => {
+    menu.querySelector('.tb-menu-label').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const wasOpen = menu.classList.contains('open');
+      closeMenus();
+      if (!wasOpen) menu.classList.add('open');
+    });
+  });
+  document.addEventListener('click', closeMenus);
+  document.querySelectorAll('.tb-item').forEach((item) => {
+    item.addEventListener('click', () => {
+      closeMenus();
+      const act = item.dataset.act;
+      if (act === 'new-task') startNewTask();
+      else if (act === 'quit') actx.window.close();
+      else if (act === 'reload') location.reload();
+      else if (act === 'theme') cycleTheme();
+      else if (act === 'clear-chat') { clearMessages(); addSystemNote('已清空当前视图'); }
+      else if (act === 'help') toggleHelp(true);
+      else if (item.dataset.toast) toast(item.dataset.toast);
+    });
+  });
+}
+
+function closeMenus() {
+  document.querySelectorAll('.tb-menu.open').forEach((m) => m.classList.remove('open'));
+}
+
+function switchTab(tab) {
+  $('tab-code').classList.toggle('active', tab === 'code');
+  $('tab-plugin').classList.toggle('active', tab === 'plugin');
+  $('plugin-placeholder').classList.toggle('hidden', tab !== 'plugin');
+}
+
+function bindSidebar() {
+  $('tab-code').addEventListener('click', () => switchTab('code'));
+  $('tab-plugin').addEventListener('click', () => switchTab('plugin'));
+  $('qa-new').addEventListener('click', startNewTask);
+  $('qa-ask').addEventListener('click', () => toast('「需要我」功能即将上线'));
+  $('qa-search').addEventListener('click', () => toast('搜索功能即将上线'));
+  $('workspace-list').addEventListener('click', (e) => {
+    // 三点按钮 → 操作菜单；其余区域 → 切换工作区
+    const dots = e.target.closest('.ws-dots');
+    if (dots) {
+      openItemMenu(dots.closest('li'));
+      return;
+    }
+    const item = e.target.closest('li');
+    if (!item) return;
+    switchWorkspace(item.dataset.name || '');
+  });
+  bindWsMenu();
+  $('ws-add').addEventListener('click', openWsModal);
+  $('ws-close').addEventListener('click', closeWsModal);
+  $('ws-cancel').addEventListener('click', closeWsModal);
+  $('ws-modal').addEventListener('click', (e) => {
+    if (e.target === $('ws-modal')) closeWsModal();
+  });
+  $('ws-pick').addEventListener('click', async () => {
+    const dir = await actx.pickDirectory();
+    if (dir) {
+      $('ws-dir-text').textContent = dir;
+      $('ws-dir-text').title = dir;
+      if (!$('ws-name').value.trim()) {
+        $('ws-name').value = dir.split(/[\\/]/).pop() || '';
+      }
+    }
+  });
+  $('ws-create').addEventListener('click', createWorkspaceFromModal);
+  $('ws-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') createWorkspaceFromModal(); });
+  $('feature-grid').addEventListener('click', (e) => {
+    const item = e.target.closest('.feat');
+    if (item) toast((item.dataset.name || '该功能') + ' 即将上线');
+  });
+}
+
+/* ---------------- 工作区（localStorage 持久化，独立上下文） ----------------
+   每个工作区 {name, path, instructions, conversationId}：path 为会话 cwd，
+   instructions 为工作区级指令（追加在系统指令之后），conversationId 是后端
+   会话 id，同时也是该工作区消息在 localStorage 里的唯一 key。
+   切换工作区不清空上下文——各自的消息按 conversationId 独立存档还原。 */
+
+const WS_KEY = 'actx.workspaces';
+const MSG_KEY = 'actx.messages';
+
+function loadWorkspaces() {
+  try { return JSON.parse(localStorage.getItem(WS_KEY)) || []; } catch (e) { return []; }
+}
+
+function saveWorkspaces(list) {
+  localStorage.setItem(WS_KEY, JSON.stringify(list));
+}
+
+function loadMsgStore() {
+  try { return JSON.parse(localStorage.getItem(MSG_KEY)) || {}; } catch (e) { return {}; }
+}
+
+function persistMessages() {
+  if (!state.conversationId) return;
+  const store = loadMsgStore();
+  store[state.conversationId] = $('messages').innerHTML;
+  localStorage.setItem(MSG_KEY, JSON.stringify(store));
+}
+
+function restoreMessages(convId) {
+  clearMessages();
+  if (!convId) return;
+  const html = loadMsgStore()[convId];
+  if (html) $('messages').innerHTML = html;
+  scrollBottom();
+}
+
+function renderWorkspaceList(selected) {
+  const ul = $('workspace-list');
+  ul.innerHTML = '';
+  const addItem = (name, title) => {
+    const li = document.createElement('li');
+    li.dataset.name = name;
+    if (name === selected) li.classList.add('active');
+    li.title = title || name;
+    const label = document.createElement('span');
+    label.className = 'ws-item-name';
+    label.textContent = name;
+    li.appendChild(label);
+    if (name) {
+      // 右侧三点按钮：悬停显示，点开置顶/删除菜单
+      const dots = document.createElement('button');
+      dots.className = 'ws-dots';
+      dots.title = '更多操作';
+      dots.textContent = '⋯';
+      li.appendChild(dots);
+    }
+    ul.appendChild(li);
+  };
+  addItem('', '默认（使用仓库根目录）');
+  loadWorkspaces().forEach((w) => addItem(w.name, w.path));
+  $('workspace-label').textContent = selected ? '工作区：' + selected : '工作区：默认';
+}
+
+async function switchWorkspace(name) {
+  if (state.busy) { renderWorkspaceList(state.workspaceName || ''); toast('请先停止当前任务'); return; }
+  persistMessages();
+  const ws = loadWorkspaces().find((w) => w.name === name) || null;
+  state.workspace = (ws && ws.path) || state.repoRoot;
+  state.workspaceName = name || null;
+  renderWorkspaceList(name);
+  state.conversationId = (ws && ws.conversationId) || null;
+  restoreMessages(state.conversationId);
+  if (name) toast('已切换到 ' + name);
+}
+
+function openWsModal() {
+  $('ws-name').value = '';
+  $('ws-instructions').value = '';
+  $('ws-dir-text').textContent = '添加本地文件夹';
+  $('ws-dir-text').title = '';
+  $('ws-modal').classList.remove('hidden');
+  $('ws-name').focus();
+}
+
+function closeWsModal() {
+  $('ws-modal').classList.add('hidden');
+}
+
+/* ---------------- 列表条目菜单（置顶 / 删除，工作区条目） ---------------- */
+
+// Open the action menu anchored to the item's ⋯ button.
+// 在条目的三点按钮下方打开操作菜单（dataset.name = 工作区名）。
+function openItemMenu(li) {
+  const menu = $('ws-menu');
+  menu.dataset.name = li.dataset.name || '';
+  menu.classList.remove('hidden');
+  const r = li.getBoundingClientRect();
+  menu.style.visibility = 'hidden';
+  menu.style.top = '0';
+  menu.style.left = '0';
+  requestAnimationFrame(() => {
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    menu.style.top = Math.min(r.bottom + 4, window.innerHeight - mh - 8) + 'px';
+    menu.style.left = Math.min(r.right - mw, window.innerWidth - mw - 8) + 'px';
+    menu.style.visibility = 'visible';
+  });
+}
+
+function closeWsMenu() {
+  $('ws-menu').classList.add('hidden');
+}
+
+function bindWsMenu() {
+  $('ws-menu').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const name = $('ws-menu').dataset.name;
+    if (btn.dataset.act === 'delete') deleteWorkspace(name);
+    else pinWorkspace(name);
+  });
+  // 点击菜单外或按 Esc 关闭
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#ws-menu') && !e.target.closest('.ws-dots')) closeWsMenu();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeWsMenu(); });
+}
+
+// 置顶：把该工作区移到列表最前面。
+function pinWorkspace(name) {
+  const list = loadWorkspaces();
+  const i = list.findIndex((w) => w.name === name);
+  if (i > 0) {
+    const [ws] = list.splice(i, 1);
+    list.unshift(ws);
+    saveWorkspaces(list);
+    renderWorkspaceList(state.workspaceName || '');
+  }
+  closeWsMenu();
+}
+
+// 删除工作区：连带清掉其消息存档；若删除的是当前工作区则切回默认。
+function deleteWorkspace(name) {
+  const ws = loadWorkspaces().find((w) => w.name === name);
+  if (!ws) { closeWsMenu(); return; }
+  if (!confirm('删除工作区「' + name + '」？其消息存档也将一并删除。')) { closeWsMenu(); return; }
+  saveWorkspaces(loadWorkspaces().filter((w) => w.name !== name));
+  if (ws.conversationId) {
+    const store = loadMsgStore();
+    delete store[ws.conversationId];
+    localStorage.setItem(MSG_KEY, JSON.stringify(store));
+  }
+  closeWsMenu();
+  if (state.workspaceName === name) switchWorkspace('');
+  else renderWorkspaceList(state.workspaceName || '');
+  toast('已删除 ' + name);
+}
+
+function createWorkspaceFromModal() {
+  const name = $('ws-name').value.trim();
+  const dir = $('ws-dir-text').textContent;
+  if (!name) { toast('请输入项目名称'); $('ws-name').focus(); return; }
+  if (!dir || dir === '添加本地文件夹') { toast('请选择本地工作目录'); return; }
+  const list = loadWorkspaces();
+  if (list.some((w) => w.name === name)) { toast('已存在同名项目'); return; }
+  list.push({
+    name,
+    path: dir,
+    instructions: $('ws-instructions').value.trim(),
+    conversationId: null,
+  });
+  saveWorkspaces(list);
+  closeWsModal();
+  switchWorkspace(name);
+}
+
+function autoResize() {
+  const input = $('prompt-input');
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 200) + 'px';
+}
+
+function bindComposer() {
+  const input = $('prompt-input');
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSend();
+    }
+  });
+  input.addEventListener('input', autoResize);
+  $('btn-send').addEventListener('click', () => (state.busy ? handleStop() : handleSend()));
+  $('btn-attach').addEventListener('click', () => toast('附件功能即将上线'));
+  $('btn-at').addEventListener('click', () => toast('上下文引用功能即将上线'));
+  $('btn-mic').addEventListener('click', () => toast('语音输入即将上线'));
+  // 审批策略与沙箱已移入「模型管理」弹窗（按供应商配置，存 providers.json）。
+}
+
+function toggleHelp(show) {
+  $('help-panel').classList.toggle('hidden', !show);
+}
+
+/* ---------------- settings panel (theme cards) ---------------- */
+
+function refreshThemeCards() {
+  const cur = currentTheme();
+  document.querySelectorAll('.theme-card').forEach((card) => {
+    card.classList.toggle('current', card.dataset.themeChoice === cur);
+  });
+}
+
+function openSettings() {
+  $('plugin-placeholder').classList.add('hidden');
+  $('settings-panel').classList.remove('hidden');
+  refreshThemeCards();
+}
+
+function closeSettings() {
+  $('settings-panel').classList.add('hidden');
+}
+
+function bindSettings() {
+  $('btn-settings').addEventListener('click', () => {
+    if ($('settings-panel').classList.contains('hidden')) openSettings();
+    else closeSettings();
+  });
+  document.querySelectorAll('.theme-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      applyTheme(card.dataset.themeChoice);
+      refreshThemeCards();
+      toast('主题：' + THEME_LABEL[card.dataset.themeChoice]);
+    });
+  });
+}
+
+function bindHelp() {
+  $('btn-help').addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleHelp($('help-panel').classList.contains('hidden'));
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#help-panel') && !e.target.closest('#btn-help')) toggleHelp(false);
+  });
+}
+
+function showConnBanner(info) {
+  $('server-state').textContent = '连接已断开';
+  $('server-dot').classList.remove('ok');
+  $('server-dot').classList.add('err');
+  const banner = $('conn-banner');
+  const code = info && info.code != null ? '（code ' + info.code + '）' : '';
+  banner.textContent = '与 app-server 的连接已断开' + code + '。请先执行 go build -o actx.exe . 构建后重启本应用。';
+  banner.classList.add('show');
+}
+
+/* ---------------- bootstrap ---------------- */
+
+async function init() {
+  applyTheme(currentTheme()); // restore remembered theme / 恢复记忆的主题
+  bindTitlebar();
+  bindSidebar();
+  bindComposer();
+  bindHelp();
+  bindSettings();
+  bindModelUI();
+  bindMessagesDelegation(); // 工具卡片折叠/展开用事件委托，innerHTML 恢复后仍有效
+  actx.rpc.onNotification(handleNotification);
+  actx.rpc.onExit(showConnBanner);
+
+  try {
+    const info = await actx.getInfo();
+    state.repoRoot = info.repoRoot;
+    state.workspace = info.repoRoot;
+    await actx.rpc.request('initialize', {
+      clientInfo: { name: 'actx_electron', title: 'ACTX Electron', version: '0.1.0' },
+    });
+    actx.rpc.notify('initialized', {});
+    state.ready = true;
+    $('server-state').textContent = '已连接 app-server';
+    $('server-dot').classList.add('ok');
+    renderWorkspaceList(state.workspaceName || '');
+    loadModels();
+  } catch (err) {
+    showErrorBar('初始化失败：' + err.message);
+  }
+}
+
+window.addEventListener('DOMContentLoaded', init);

@@ -2,25 +2,28 @@ package appserver
 
 import (
 	"encoding/json"
-	"fmt"
+	"strconv"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/H-H1/actx/internal/protocol"
 )
 
-// nextServerRequestID is the auto-incrementing id for server-initiated requests.
-// nextServerRequestID 是服务器发起请求的自增 ID。
-var nextServerRequestID int64 = 1
-
 // bridgeEvent converts an internal protocol.Event to the appropriate
-// bridgeEvent 将内部 protocol.Event 转换为适当的
+// bridgeEvent 将内部 protocol.Event 转换为适当的 JSON-RPC 通知
 // JSON-RPC notification(s) and sends them to the client.
-// JSON-RPC 通知并发送给客户端。
+// 并发送给客户端。
+// Legacy (Electron-era) threads receive the v1 notification set instead
+// 旧代（Electron 桌面端）线程收到 v1 通知集而不是 v2 通知集，
+// of the v2 one; the two sets are mutually exclusive per thread.
+// 两套通知按线程互斥。
 func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event) {
 	msg := ev.Msg
+	if ts.legacy {
+		s.bridgeLegacyEvent(threadID, ts, msg)
+		return
+	}
+
 	turnID := ts.activeTurn
 
 	switch msg.Type {
@@ -36,8 +39,11 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		return
 
 	case protocol.EvAgentMessageDelta:
+		if msg.Delta == "" {
+			return
+		}
 		itemID := "msg-" + turnID
-		s.upsertItem(ts, itemID, "agentMessage", turnID, "inProgress")
+		s.ensureAgentMessageItem(ts, turnID, itemID)
 		s.sendNotification("item/agentMessage/delta", ItemDeltaParams{
 			ThreadID: threadID,
 			TurnID:   turnID,
@@ -47,17 +53,19 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		return
 
 	case protocol.EvAgentMessage:
-		itemID := "msg-" + turnID
-		text := msg.Message
-		if text == "" {
+		if msg.Message == "" {
 			return
 		}
-		textJSON, _ := json.Marshal(text)
-		s.upsertItemComplete(ts, itemID, "agentMessage", turnID, textJSON)
+		itemID := "msg-" + turnID
+		item := s.completeAgentMessageItem(ts, turnID, itemID, msg.Message)
+		if item == nil {
+			return
+		}
 		s.sendNotification("item/completed", ItemNotificationParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-			Item:     *ts.items[itemID],
+			Item:          item,
+			ThreadID:      threadID,
+			TurnID:        turnID,
+			CompletedAtMs: time.Now().UnixMilli(),
 		})
 		return
 
@@ -66,56 +74,62 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 			return
 		}
 		itemID := "reasoning-" + turnID
-		summaryJSON, _ := json.Marshal(msg.Message)
-		s.upsertItemComplete(ts, itemID, "reasoning", turnID, summaryJSON)
+		item := s.completeReasoningItem(ts, turnID, itemID, msg.Message)
+		if item == nil {
+			return
+		}
 		s.sendNotification("item/completed", ItemNotificationParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-			Item:     *ts.items[itemID],
+			Item:          item,
+			ThreadID:      threadID,
+			TurnID:        turnID,
+			CompletedAtMs: time.Now().UnixMilli(),
 		})
 		return
 
 	case protocol.EvReasoningDelta:
 		// Stream reasoning deltas to the client so IDE/JSON-RPC clients
+		// 向客户端流式推送推理增量，以便 IDE/JSON-RPC 客户端
 		// can render the model's live thinking stream.
-		// 向客户端流式推送推理增量，以便 IDE/JSON-RPC 客户端能渲染模型实时的思考流。
+		// 能渲染模型实时的思考流。
 		if msg.Delta == "" {
 			return
 		}
 		itemID := "reasoning-" + turnID
-		s.upsertItem(ts, itemID, "reasoning", turnID, "inProgress")
-		s.sendNotification("item/reasoning/delta", ItemDeltaParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-			ItemID:   itemID,
-			Delta:    msg.Delta,
+		s.ensureReasoningItem(ts, turnID, itemID)
+		s.sendNotification("item/reasoning/textDelta", ReasoningTextDeltaParams{
+			ThreadID:     threadID,
+			TurnID:       turnID,
+			ItemID:       itemID,
+			Delta:        msg.Delta,
+			ContentIndex: 0,
 		})
 		return
 
 	case protocol.EvExecCommandBegin:
 		itemID := "cmd-" + msg.CallID
-		cmdJSON, _ := json.Marshal(msg.Command)
-		cwdJSON, _ := json.Marshal(msg.Cwd)
-		s.upsertItemStarted(ts, itemID, "commandExecution", turnID, cmdJSON, cwdJSON)
-		s.sendNotification("item/started", ItemNotificationParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-			Item:     *ts.items[itemID],
-		})
-
-		// If approval is needed, send a server request.
-		// 如果需要审批，发送服务器请求。
-		if s.needsApproval(ts, msg.Command) {
-			s.sendExecApprovalRequest(threadID, turnID, msg.CallID, msg.Command, msg.Cwd)
+		// v2 carries the command as a single string, not an argv array.
+		// v2 以单字符串携带命令，而不是 argv 数组。
+		command := strings.Join(msg.Command, " ")
+		item := s.ensureCommandItem(ts, turnID, itemID, command, msg.Cwd)
+		if item == nil {
+			return
 		}
+		s.sendNotification("item/started", ItemNotificationParams{
+			Item:        item,
+			ThreadID:    threadID,
+			TurnID:      turnID,
+			StartedAtMs: time.Now().UnixMilli(),
+		})
 		return
 
 	case protocol.EvExecCommandOutputDelta:
-		itemID := "cmd-" + msg.CallID
+		if msg.OutputDelta == "" {
+			return
+		}
 		s.sendNotification("item/commandExecution/outputDelta", ItemDeltaParams{
 			ThreadID: threadID,
 			TurnID:   turnID,
-			ItemID:   itemID,
+			ItemID:   "cmd-" + msg.CallID,
 			Delta:    msg.OutputDelta,
 		})
 		return
@@ -126,39 +140,49 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		if msg.ExitCode != nil {
 			exitCode = *msg.ExitCode
 		}
-		outputJSON, _ := json.Marshal(msg.Output)
-		s.updateCommandItem(ts, itemID, turnID, exitCode, msg.DurationMs, outputJSON)
+		item := s.completeCommandItem(ts, turnID, itemID, exitCode, msg.DurationMs, msg.Output)
+		if item == nil {
+			return
+		}
 		s.sendNotification("item/completed", ItemNotificationParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-			Item:     *ts.items[itemID],
+			Item:          item,
+			ThreadID:      threadID,
+			TurnID:        turnID,
+			CompletedAtMs: time.Now().UnixMilli(),
 		})
 		return
 
 	case protocol.EvExecApprovalRequest:
 		// Send approval request as a server-initiated JSON-RPC request.
 		// 作为服务器发起的 JSON-RPC 请求发送审批请求。
-		s.sendExecApprovalRequest(threadID, turnID, msg.CallID, msg.Command, msg.Cwd)
+		s.sendExecApprovalRequest(threadID, msg.CallID, msg.Command, msg.Cwd)
 		return
 
 	case protocol.EvPatchApplyBegin:
 		itemID := "patch-" + msg.CallID
-		s.upsertItemStarted(ts, itemID, "fileChange", turnID, nil, nil)
+		item := s.ensureFileChangeItem(ts, turnID, itemID)
+		if item == nil {
+			return
+		}
 		s.sendNotification("item/started", ItemNotificationParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-			Item:     *ts.items[itemID],
+			Item:        item,
+			ThreadID:    threadID,
+			TurnID:      turnID,
+			StartedAtMs: time.Now().UnixMilli(),
 		})
 		return
 
 	case protocol.EvPatchApplyUpdated:
 		itemID := "patch-" + msg.CallID
-		changesJSON, _ := json.Marshal(msg.Message)
-		s.updatePatchItem(ts, itemID, turnID, changesJSON)
+		item := s.completeFileChangeItem(ts, turnID, itemID)
+		if item == nil {
+			return
+		}
 		s.sendNotification("item/completed", ItemNotificationParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-			Item:     *ts.items[itemID],
+			Item:          item,
+			ThreadID:      threadID,
+			TurnID:        turnID,
+			CompletedAtMs: time.Now().UnixMilli(),
 		})
 		return
 
@@ -166,7 +190,7 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		return
 
 	case protocol.EvPatchApprovalRequest:
-		s.sendPatchApprovalRequest(threadID, turnID, msg.CallID, msg.PatchContent)
+		s.sendPatchApprovalRequest(threadID, msg.CallID, msg.PatchContent)
 		return
 
 	case protocol.EvTokenCount:
@@ -175,24 +199,14 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		return
 
 	case protocol.EvTurnComplete:
-		// Mark the active turn as completed.
-		// 将活动轮次标记为已完成。
-		var completedTurn Turn
-		s.mu.Lock()
-		for i := range ts.turns {
-			if ts.turns[i].ID == turnID {
-				ts.turns[i].Status = "completed"
-				completedTurn = ts.turns[i]
-			}
-		}
-		ts.activeTurn = ""
-		ts.updatedAt = time.Now().Unix()
-		s.mu.Unlock()
-
+		// Mark the active turn as completed and emit turn/completed with
+		// 将活动轮次标记为已完成，并发送含完整 turn 对象的
+		// the full turn object, then flip the thread back to idle.
+		// turn/completed 通知，随后把线程切回 idle。
+		completed := s.finishTurn(ts, turnID, "completed", nil)
 		s.sendNotification("turn/completed", TurnCompletedParams{
 			ThreadID: threadID,
-			TurnID:   turnID,
-			Turn:     completedTurn,
+			Turn:     completed,
 		})
 		s.sendNotification("thread/status/changed", ThreadStatusChangedParams{
 			ThreadID: threadID,
@@ -201,21 +215,10 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		return
 
 	case protocol.EvTurnAborted:
-		var abortedTurn Turn
-		s.mu.Lock()
-		for i := range ts.turns {
-			if ts.turns[i].ID == turnID {
-				ts.turns[i].Status = "interrupted"
-				abortedTurn = ts.turns[i]
-			}
-		}
-		ts.activeTurn = ""
-		s.mu.Unlock()
-
+		aborted := s.finishTurn(ts, turnID, "interrupted", nil)
 		s.sendNotification("turn/completed", TurnCompletedParams{
 			ThreadID: threadID,
-			TurnID:   turnID,
-			Turn:     abortedTurn,
+			Turn:     aborted,
 		})
 		s.sendNotification("thread/status/changed", ThreadStatusChangedParams{
 			ThreadID: threadID,
@@ -224,31 +227,20 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		return
 
 	case protocol.EvStreamError:
-		errParams := ErrorNotificationParams{
-			ThreadID: threadID,
-			TurnID:   turnID,
-		}
-		errParams.Error.Message = msg.ErrorMsg
-
-		s.sendNotification("error", errParams)
-
-		// Also complete the turn.
-		// 同时完成轮次。
-		var failedTurn Turn
-		s.mu.Lock()
-		for i := range ts.turns {
-			if ts.turns[i].ID == turnID {
-				ts.turns[i].Status = "failed"
-				failedTurn = ts.turns[i]
-			}
-		}
-		ts.activeTurn = ""
-		s.mu.Unlock()
-
+		// Emit the error notification, then complete the failed turn.
+		// 先发出错误通知，然后完成失败的轮次。
+		s.sendNotification("error", ErrorNotificationParams{
+			Error: ErrorNotificationError{
+				Message: msg.ErrorMsg,
+			},
+			WillRetry: false,
+			ThreadID:  threadID,
+			TurnID:    turnID,
+		})
+		failed := s.finishTurn(ts, turnID, "failed", &TurnError{Message: msg.ErrorMsg})
 		s.sendNotification("turn/completed", TurnCompletedParams{
 			ThreadID: threadID,
-			TurnID:   turnID,
-			Turn:     failedTurn,
+			Turn:     failed,
 		})
 		s.sendNotification("thread/status/changed", ThreadStatusChangedParams{
 			ThreadID: threadID,
@@ -265,222 +257,322 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 	}
 }
 
-// upsertItem creates or updates an item in the thread state with "inProgress" status.
-// upsertItem 在线程状态中创建或更新一个状态为 "inProgress" 的项目。
-func (s *Server) upsertItem(ts *threadState, itemID, itemType, turnID, status string) {
+// findTurn returns a pointer to the turn with the given id, or nil.
+// findTurn 返回具有给定 id 的轮次指针，找不到时返回 nil。
+// The caller must hold s.mu.
+// 调用方必须持有 s.mu。
+func findTurn(ts *threadState, turnID string) *Turn {
+	for i := range ts.turns {
+		if ts.turns[i].ID == turnID {
+			return &ts.turns[i]
+		}
+	}
+	return nil
+}
+
+// findItem returns the stored item with the given id inside the turn.
+// findItem 返回轮次内具有给定 id 的已存储项目。
+// The caller must hold s.mu.
+// 调用方必须持有 s.mu。
+func findItem(turn *Turn, itemID string) any {
+	for _, it := range turn.Items {
+		switch item := it.(type) {
+		case *AgentMessageItem:
+			if item.ID == itemID {
+				return item
+			}
+		case *ReasoningItem:
+			if item.ID == itemID {
+				return item
+			}
+		case *CommandExecutionItem:
+			if item.ID == itemID {
+				return item
+			}
+		case *FileChangeItem:
+			if item.ID == itemID {
+				return item
+			}
+		case *ToolCallItem:
+			if item.ID == itemID {
+				return item
+			}
+		}
+	}
+	return nil
+}
+
+// ensureAgentMessageItem creates the agentMessage item in the turn if absent.
+// ensureAgentMessageItem 在轮次中创建尚不存在的 agentMessage 项目。
+func (s *Server) ensureAgentMessageItem(ts *threadState, turnID, itemID string) *AgentMessageItem {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if ts.items == nil {
-		ts.items = make(map[string]*TurnItem)
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
 	}
+	if it := findItem(turn, itemID); it != nil {
+		return it.(*AgentMessageItem)
+	}
+	item := &AgentMessageItem{Type: "agentMessage", ID: itemID}
+	turn.Items = append(turn.Items, item)
+	return item
+}
 
-	if _, ok := ts.items[itemID]; !ok {
-		ts.items[itemID] = &TurnItem{
-			ID:     itemID,
-			Type:   itemType,
-			Status: status,
-			TurnID: turnID,
-		}
+// completeAgentMessageItem ensures the agentMessage item and fills its text.
+// completeAgentMessageItem 确保 agentMessage 项目存在并填充其文本。
+func (s *Server) completeAgentMessageItem(ts *threadState, turnID, itemID, text string) *AgentMessageItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
+	}
+	var item *AgentMessageItem
+	if it := findItem(turn, itemID); it != nil {
+		item = it.(*AgentMessageItem)
 	} else {
-		ts.items[itemID].Status = status
-		ts.items[itemID].TurnID = turnID
+		item = &AgentMessageItem{Type: "agentMessage", ID: itemID}
+		turn.Items = append(turn.Items, item)
 	}
+	item.Text = text
+	return item
 }
 
-// upsertItemStarted creates an item with initial data.
-// upsertItemStarted 创建一个带有初始数据的项目。
-func (s *Server) upsertItemStarted(ts *threadState, itemID, itemType, turnID string, cmdJSON, cwdJSON json.RawMessage) {
+// ensureReasoningItem creates the reasoning item in the turn if absent.
+// ensureReasoningItem 在轮次中创建尚不存在的 reasoning 项目。
+func (s *Server) ensureReasoningItem(ts *threadState, turnID, itemID string) *ReasoningItem {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if ts.items == nil {
-		ts.items = make(map[string]*TurnItem)
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
 	}
-
-	ts.items[itemID] = &TurnItem{
-		ID:      itemID,
-		Type:    itemType,
-		Status:  "inProgress",
-		Command: cmdJSON,
-		Cwd:     cwdJSON,
-		TurnID:  turnID,
+	if it := findItem(turn, itemID); it != nil {
+		return it.(*ReasoningItem)
 	}
+	item := &ReasoningItem{Type: "reasoning", ID: itemID, Summary: []string{}, Content: []string{}}
+	turn.Items = append(turn.Items, item)
+	return item
 }
 
-// upsertItemComplete creates or updates an item with completed status and text.
-// upsertItemComplete 创建或更新一个状态为已完成并带有文本的项目。
-func (s *Server) upsertItemComplete(ts *threadState, itemID, itemType, turnID string, textJSON json.RawMessage) {
+// completeReasoningItem ensures the reasoning item and fills summary/content.
+// completeReasoningItem 确保 reasoning 项目存在并填充 summary 与 content。
+func (s *Server) completeReasoningItem(ts *threadState, turnID, itemID, text string) *ReasoningItem {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if ts.items == nil {
-		ts.items = make(map[string]*TurnItem)
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
 	}
-
-	item, ok := ts.items[itemID]
-	if !ok {
-		item = &TurnItem{
-			ID:     itemID,
-			Type:   itemType,
-			TurnID: turnID,
-		}
-		ts.items[itemID] = item
+	var item *ReasoningItem
+	if it := findItem(turn, itemID); it != nil {
+		item = it.(*ReasoningItem)
+	} else {
+		item = &ReasoningItem{Type: "reasoning", ID: itemID}
+		turn.Items = append(turn.Items, item)
 	}
-
-	item.Status = "completed"
-	switch itemType {
-	case "agentMessage":
-		item.Text = textJSON
-	case "reasoning":
-		item.Summary = textJSON
-	}
+	item.Summary = []string{text}
+	item.Content = []string{text}
+	return item
 }
 
-// updateCommandItem updates a command execution item with output and exit code.
-// updateCommandItem 使用输出和退出码更新命令执行项目。
-func (s *Server) updateCommandItem(ts *threadState, itemID, turnID string, exitCode int, durationMs *int64, outputJSON json.RawMessage) {
+// ensureCommandItem creates the commandExecution item in the turn if absent,
+// ensureCommandItem 在轮次中创建尚不存在的 commandExecution 项目，
+// with its in-progress fields (nulls for output/exit/duration).
+// 填充进行中字段（output/exit/duration 为 null）。
+func (s *Server) ensureCommandItem(ts *threadState, turnID, itemID, command, cwd string) *CommandExecutionItem {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	item, ok := ts.items[itemID]
-	if !ok {
-		item = &TurnItem{
-			ID:     itemID,
-			Type:   "commandExecution",
-			TurnID: turnID,
-		}
-		ts.items[itemID] = item
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
 	}
+	if it := findItem(turn, itemID); it != nil {
+		return it.(*CommandExecutionItem)
+	}
+	item := &CommandExecutionItem{
+		Type:           "commandExecution",
+		ID:             itemID,
+		Command:        command,
+		Cwd:            cwd,
+		Source:         "codex_cli",
+		Status:         "inProgress",
+		CommandActions: []json.RawMessage{},
+	}
+	turn.Items = append(turn.Items, item)
+	return item
+}
 
-	item.Status = "completed"
+// completeCommandItem fills the commandExecution item's completion fields.
+// completeCommandItem 填充 commandExecution 项目的完成字段。
+func (s *Server) completeCommandItem(ts *threadState, turnID, itemID string, exitCode int, durationMs *int64, output string) *CommandExecutionItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
+	}
+	var item *CommandExecutionItem
+	if it := findItem(turn, itemID); it != nil {
+		item = it.(*CommandExecutionItem)
+	} else {
+		item = &CommandExecutionItem{Type: "commandExecution", ID: itemID}
+		turn.Items = append(turn.Items, item)
+	}
+	status := "completed"
+	if exitCode != 0 {
+		status = "failed"
+	}
+	item.Status = status
+	item.AggregatedOutput = &output
 	item.ExitCode = &exitCode
-	item.Output = outputJSON
-	item.AggregatedOutput = outputJSON
-	if durationMs != nil {
-		d := *durationMs
-		item.DurationMs = &d
-	}
+	item.DurationMs = durationMs
+	return item
 }
 
-// updatePatchItem updates a file change item with changes.
-// updatePatchItem 使用变更内容更新文件变更项目。
-func (s *Server) updatePatchItem(ts *threadState, itemID, turnID string, changesJSON json.RawMessage) {
+// ensureFileChangeItem creates the fileChange item in the turn if absent.
+// ensureFileChangeItem 在轮次中创建尚不存在的 fileChange 项目。
+func (s *Server) ensureFileChangeItem(ts *threadState, turnID, itemID string) *FileChangeItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
+	}
+	if it := findItem(turn, itemID); it != nil {
+		return it.(*FileChangeItem)
+	}
+	item := &FileChangeItem{
+		Type:    "fileChange",
+		ID:      itemID,
+		Changes: []FileChangeEntry{},
+		Status:  "inProgress",
+	}
+	turn.Items = append(turn.Items, item)
+	return item
+}
+
+// completeFileChangeItem marks the fileChange item completed.
+// completeFileChangeItem 将 fileChange 项目标记为完成。
+func (s *Server) completeFileChangeItem(ts *threadState, turnID, itemID string) *FileChangeItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	turn := findTurn(ts, turnID)
+	if turn == nil {
+		return nil
+	}
+	var item *FileChangeItem
+	if it := findItem(turn, itemID); it != nil {
+		item = it.(*FileChangeItem)
+	} else {
+		item = &FileChangeItem{Type: "fileChange", ID: itemID, Changes: []FileChangeEntry{}}
+		turn.Items = append(turn.Items, item)
+	}
+	item.Status = "completed"
+	return item
+}
+
+// finishTurn marks the turn finished (completed/interrupted/failed), fills
+// finishTurn 将轮次标记为结束（completed/interrupted/failed），
+// its completion timing, clears the active turn, and returns a snapshot.
+// 填充完成时间、清除活动轮次并返回快照。
+func (s *Server) finishTurn(ts *threadState, turnID, status string, terr *TurnError) Turn {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	item, ok := ts.items[itemID]
-	if !ok {
-		item = &TurnItem{
-			ID:     itemID,
-			Type:   "fileChange",
-			TurnID: turnID,
+	var out Turn
+	for i := range ts.turns {
+		if ts.turns[i].ID == turnID {
+			ts.turns[i].Status = status
+			ts.turns[i].Error = terr
+			now := time.Now().Unix()
+			ts.turns[i].CompletedAt = &now
+			if ts.turns[i].StartedAt != nil {
+				d := (now - *ts.turns[i].StartedAt) * 1000
+				ts.turns[i].DurationMs = &d
+			}
+			out = ts.turns[i]
 		}
-		ts.items[itemID] = item
 	}
-
-	item.Status = "completed"
-	item.Changes = changesJSON
-}
-
-// needsApproval checks if a command requires approval based on the thread's policy.
-// needsApproval 根据线程策略检查命令是否需要审批。
-func (s *Server) needsApproval(ts *threadState, command []string) bool {
-	// The agent session already handles approval logic internally.
-	// 代理会话已在内部处理审批逻辑。
-	// This is a fallback for the bridge layer.
-	// 这是桥接层的回退方案。
-	return false
+	if ts.activeTurn == turnID {
+		ts.activeTurn = ""
+	}
+	ts.updatedAt = time.Now().Unix()
+	return out
 }
 
 // sendExecApprovalRequest sends a server-initiated JSON-RPC request for
-// sendExecApprovalRequest 发送服务器发起的 JSON-RPC 请求，
-// command execution approval.
-// 用于命令执行审批。
-func (s *Server) sendExecApprovalRequest(threadID, turnID, callID string, command []string, cwd string) {
-	reqID := nextServerRequestID
-	nextServerRequestID++
+// sendExecApprovalRequest 以 v1 兼容方法名 execCommandApproval 发送
+// command execution approval (v1-compatible method name "execCommandApproval").
+// 服务器发起的命令执行审批请求。
+func (s *Server) sendExecApprovalRequest(threadID, callID string, command []string, cwd string) {
+	s.mu.Lock()
+	s.nextRequestID++
+	reqID := s.nextRequestID
+	if s.pendingApprovals == nil {
+		s.pendingApprovals = make(map[int64]*pendingApproval)
+	}
+	s.pendingApprovals[reqID] = &pendingApproval{
+		threadID: threadID,
+		callID:   callID,
+		kind:     "exec",
+	}
+	s.mu.Unlock()
 
 	params := ExecApprovalParams{
-		ThreadID: threadID,
-		TurnID:   turnID,
-		CallID:   callID,
-		Command:  command,
-		Cwd:      cwd,
+		ConversationID: threadID,
+		CallID:         callID,
+		ApprovalID:     nil, // marshals as JSON null
+		// marshals 为 JSON null
+		Command:   command,
+		Cwd:       cwd,
+		Reason:    nil,
+		ParsedCmd: []json.RawMessage{},
 	}
 
-	paramsJSON, _ := json.Marshal(params)
-
-	s.send(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      reqID,
-		"method":  "shellExecApproval",
-		"params":  json.RawMessage(paramsJSON),
+	s.send(JSONRPCRequest{
+		ID:     json.RawMessage(strconv.FormatInt(reqID, 10)),
+		Method: "execCommandApproval",
+		Params: mustMarshal(params),
 	})
 }
 
 // sendPatchApprovalRequest sends a server-initiated JSON-RPC request for
-// sendPatchApprovalRequest 发送服务器发起的 JSON-RPC 请求，
-// patch application approval.
-// 用于补丁应用审批。
-func (s *Server) sendPatchApprovalRequest(threadID, turnID, callID string, patchContent string) {
-	reqID := nextServerRequestID
-	nextServerRequestID++
+// sendPatchApprovalRequest 以 v1 兼容方法名 applyPatchApproval 发送
+// patch application approval (v1-compatible method name "applyPatchApproval").
+// 服务器发起的补丁应用审批请求。
+func (s *Server) sendPatchApprovalRequest(threadID, callID string, patchContent string) {
+	s.mu.Lock()
+	s.nextRequestID++
+	reqID := s.nextRequestID
+	if s.pendingApprovals == nil {
+		s.pendingApprovals = make(map[int64]*pendingApproval)
+	}
+	s.pendingApprovals[reqID] = &pendingApproval{
+		threadID: threadID,
+		callID:   callID,
+		kind:     "patch",
+	}
+	s.mu.Unlock()
 
+	// The agent exposes no structured per-file change info, so the whole
+	// 代理不提供结构化的逐文件变更信息，因此整份补丁文本
+	// patch text is carried as a single diff under an empty path key.
+	// 以空路径键下的单个 diff 形式携带。
 	params := PatchApprovalParams{
-		ThreadID:     threadID,
-		TurnID:       turnID,
-		CallID:       callID,
-		PatchContent: patchContent,
+		ConversationID: threadID,
+		CallID:         callID,
+		FileChanges: map[string]PatchFileChange{
+			"": {ChangeKind: "add", Diff: patchContent},
+		},
+		GrantRoot: nil,
+		Reason:    nil,
 	}
 
-	paramsJSON, _ := json.Marshal(params)
-
-	s.send(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      reqID,
-		"method":  "applyPatchApproval",
-		"params":  json.RawMessage(paramsJSON),
+	s.send(JSONRPCRequest{
+		ID:     json.RawMessage(strconv.FormatInt(reqID, 10)),
+		Method: "applyPatchApproval",
+		Params: mustMarshal(params),
 	})
-}
-
-// newItemID generates a unique item ID.
-// newItemID 生成唯一的项目 ID。
-func newItemID(prefix string) string {
-	return fmt.Sprintf("%s-%s", prefix, uuid.NewString()[:8])
-}
-
-// jsonString safely marshals a string to JSON RawMessage.
-// jsonString 安全地将字符串序列化为 JSON RawMessage。
-func jsonString(s string) json.RawMessage {
-	data, _ := json.Marshal(s)
-	return json.RawMessage(data)
-}
-
-// jsonStringArray safely marshals a string slice to JSON RawMessage.
-// jsonStringArray 安全地将字符串切片序列化为 JSON RawMessage。
-func jsonStringArray(ss []string) json.RawMessage {
-	data, _ := json.Marshal(ss)
-	return json.RawMessage(data)
-}
-
-// ensureFields returns a non-nil empty slice if the input is nil, for
-// ensureFields 如果输入为 nil 则返回非 nil 的空切片，
-// JSON serialization consistency.
-// 以保证 JSON 序列化的一致性。
-func ensureFields[T any](s []T) []T {
-	if s == nil {
-		return []T{}
-	}
-	return s
-}
-
-// splitCommand splits a command string into argv for display purposes.
-// splitCommand 将命令字符串拆分为 argv 用于显示目的。
-func splitCommand(cmd string) []string {
-	parts := strings.Fields(cmd)
-	if len(parts) == 0 {
-		return []string{cmd}
-	}
-	return parts
 }

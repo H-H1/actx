@@ -1,0 +1,17 @@
+{
+  "name": "actx-front",
+  "version": "0.1.0",
+  "description": "ACTX Electron desktop frontend for `actx app-server` (JSON-RPC over stdio)",
+  "main": "main.js",
+  "scripts": {
+    "prestart": "node build-backend.js",
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["electron"]
+  }
+}
+

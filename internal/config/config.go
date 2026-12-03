@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -290,6 +291,28 @@ type Config struct {
 	// "api"（默认）通过 API tools 参数发送工具（需要函数调用支持）。
 	// "prompt" 将工具描述注入系统提示词，并从模型文本输出中解析工具调用。
 	ToolsMode string
+
+	// ModelExtraParams holds provider-specific top-level request fields
+	// (e.g. reasoning knobs) merged into every model request body. Set
+	// from the active provider in providers.json (extraParams).
+	// ModelExtraParams 保存供应商特有的顶层请求字段（如推理参数），会
+	// 合并进每个模型请求体。来自 providers.json 中启用供应商的
+	// extraParams。
+	ModelExtraParams json.RawMessage
+
+	// ModelReasoningEffort is the model-level reasoning effort
+	// (none/low/medium/high) from the active provider (reasoningEffort);
+	// empty keeps the per-turn default.
+	// ModelReasoningEffort 是来自启用供应商的模型级推理强度
+	// （none/low/medium/high，reasoningEffort）；留空保持按轮次默认。
+	ModelReasoningEffort string
+
+	// ModelReasoningSummary is the model-level reasoning summary
+	// preference (auto/concise/detailed) from the active provider
+	// (reasoningSummary); empty keeps the default.
+	// ModelReasoningSummary 是来自启用供应商的模型级推理摘要偏好
+	// （auto/concise/detailed，reasoningSummary）；留空保持默认。
+	ModelReasoningSummary string
 
 	// History is the maximum number of lines retained in the persistent
 	// history file.

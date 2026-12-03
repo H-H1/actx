@@ -136,6 +136,14 @@ type responsesStreamEvent struct {
 	// Response wraps usage and error info on terminal events.
 	// Response 在终止事件上包装用量与错误信息。
 	Response *responsesOutput `json:"response"`
+	// Code / Message carry top-level error details on bare "error" events:
+	// some providers send no response envelope at all, and dereferencing
+	// Response.Error then panics (killing the whole process).
+	// Code / Message 在裸 "error" 事件上携带顶层错误信息：部分供应商
+	// 完全不带 response 包装，此时解引用 Response.Error 会 panic
+	// （并杀死整个进程）。
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // responsesOutput is the top-level response object carried by terminal
@@ -292,6 +300,18 @@ func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model 
 	if effort == "" {
 		effort = "medium"
 	}
+	// Model-level configured effort (providers.json) overrides the
+	// per-turn/default value.
+	// 模型级配置的推理强度（providers.json）覆盖按轮次/默认的取值。
+	if c.reasoningEffort != "" {
+		effort = c.reasoningEffort
+	}
+	summary := "auto"
+	// Configured summary preference wins over the "auto" default.
+	// 配置的摘要偏好覆盖默认的 "auto"。
+	if c.reasoningSummary != "" {
+		summary = c.reasoningSummary
+	}
 	reqBody := responsesRequest{
 		Model:        model,
 		Input:        buildResponsesInput(prompt.Input),
@@ -300,7 +320,7 @@ func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model 
 		ToolChoice:   "auto",
 		Reasoning: &responsesReasoning{
 			Effort:  effort,
-			Summary: "auto",
+			Summary: summary,
 		},
 		Stream: true,
 	}
@@ -309,6 +329,7 @@ func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model 
 	if err != nil {
 		return nil, fmt.Errorf("marshal request body: %w", err)
 	}
+	raw = c.mergeExtra(raw)
 
 	// The /responses endpoint hangs off the configured base URL; trim any
 	// trailing slash to avoid "//".
@@ -344,7 +365,19 @@ func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model 
 	go func() {
 		defer resp.Body.Close()
 		defer close(events)
-
+		// Last-resort guard: a malformed provider event must degrade to a
+		// stream error, never take the whole process down. Registered last
+		// so it runs BEFORE close(events) (LIFO) and can still emit.
+		// 最后防线：供应商的畸形事件必须降级为流错误，绝不能拖垮整个
+		// 进程。最后注册，因而按 LIFO 先于 close(events) 执行，仍可发事件。
+		defer func() {
+			if r := recover(); r != nil {
+				select {
+				case <-ctx.Done():
+				case events <- ResponseEvent{Type: EventError, Err: fmt.Errorf("responses stream panic: %v", r)}:
+				}
+			}
+		}()
 		// The SSE event trail aggregates wire events into self-contained
 		// lines (each prefixed with [type]) carried on the emitted
 		// ResponseEvent via its Trail field. The consumer (processStream)
@@ -469,7 +502,18 @@ func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model 
 				return
 
 			case "error":
-				if !c.emit(ctx, events, ResponseEvent{Type: EventError, Err: fmt.Errorf("responses stream error, %s", ev.Response.Error.Message), Trail: trailAgg.add(ev.Type, "", true)}) {
+				// Error events arrive in two shapes: a bare top-level event
+				// (code/message) or one wrapping a response object. Neither
+				// is guaranteed present — never dereference blindly.
+				// 错误事件有两种形态：裸顶层事件（code/message）或包装了
+				// response 对象的事件。两者都不保证存在——绝不能盲目解引用。
+				msg := "responses stream error"
+				if ev.Message != "" {
+					msg += ", " + ev.Message
+				} else if ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "" {
+					msg += ", " + ev.Response.Error.Message
+				}
+				if !c.emit(ctx, events, ResponseEvent{Type: EventError, Err: fmt.Errorf("%s", msg), Trail: trailAgg.add(ev.Type, msg, true)}) {
 					return
 				}
 			}

@@ -268,10 +268,13 @@ type EventMsg struct {
 
 	// Common fields used across multiple event types
 	// 跨多个事件类型使用的公共字段
-	TurnID   TurnId   `json:"turn_id,omitempty"`
-	Message  string   `json:"message,omitempty"`
-	CallID   CallId   `json:"call_id,omitempty"`
-	ToolName ToolName `json:"tool_name,omitempty"`
+	TurnID    TurnId   `json:"turn_id,omitempty"`
+	Message   string   `json:"message,omitempty"`
+	CallID    CallId   `json:"call_id,omitempty"`
+	ToolName  ToolName `json:"tool_name,omitempty"`
+	// Arguments is the raw JSON argument string of a tool call.
+	// Arguments 是工具调用的原始 JSON 参数字符串。
+	Arguments string   `json:"arguments,omitempty"`
 
 	// ExecCommandBegin / End
 	Command     []string `json:"command,omitempty"`
@@ -329,6 +332,8 @@ const (
 	EvContextCompacted       EventType = "context_compacted"
 	EvStreamError            EventType = "stream_error"
 	EvShutdownComplete       EventType = "shutdown_complete"
+	EvToolCallBegin          EventType = "tool_call_begin"
+	EvToolCallEnd            EventType = "tool_call_end"
 	EvMcpToolCallBegin       EventType = "mcp_tool_call_begin"
 	EvMcpToolCallEnd         EventType = "mcp_tool_call_end"
 	EvMcpStartupUpdate       EventType = "mcp_startup_update"
@@ -380,6 +385,20 @@ func ExecCommandEndEvent(turnID TurnId, callID CallId, exitCode int, output stri
 // ExecApprovalRequestEvent 创建命令的审批请求。
 func ExecApprovalRequestEvent(turnID TurnId, callID CallId, command []string, cwd string) EventMsg {
 	return EventMsg{Type: EvExecApprovalRequest, TurnID: turnID, CallID: callID, Command: command, Cwd: cwd}
+}
+
+// ToolCallBeginEvent creates a generic tool call begin event carrying the
+// tool name and its raw JSON arguments.
+// ToolCallBeginEvent 创建通用工具调用开始事件，携带工具名与原始 JSON 参数。
+func ToolCallBeginEvent(turnID TurnId, callID CallId, toolName ToolName, arguments string) EventMsg {
+	return EventMsg{Type: EvToolCallBegin, TurnID: turnID, CallID: callID, ToolName: toolName, Arguments: arguments}
+}
+
+// ToolCallEndEvent creates a generic tool call end event carrying the tool
+// name and the result text (or error).
+// ToolCallEndEvent 创建通用工具调用结束事件，携带工具名与结果文本（或错误）。
+func ToolCallEndEvent(turnID TurnId, callID CallId, toolName ToolName, output string) EventMsg {
+	return EventMsg{Type: EvToolCallEnd, TurnID: turnID, CallID: callID, ToolName: toolName, Message: output}
 }
 
 // PatchApprovalRequestEvent creates an approval request for a patch.

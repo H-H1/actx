@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/H-H1/actx/internal/config"
 	"github.com/H-H1/actx/internal/model"
 	"github.com/H-H1/actx/internal/protocol"
 )
@@ -73,6 +74,11 @@ type TurnLogger struct {
 	// 系统提示词只写一次；内容真正变化时（如工具模式从 api 自动切换
 	// 到 prompt、追加了工具提示词）才重新记录。
 	lastInstr string
+	// configSummary is the pretty-printed snapshot of the active config,
+	// printed above every "[request body]" section (see SetConfigSummary).
+	// configSummary 是当前生效配置的格式化快照，打印在每段
+	// "[request body]" 上方（见 SetConfigSummary）。
+	configSummary string
 }
 
 // NewTurnLogger opens (or appends to) the per-thread plain-text log file
@@ -94,6 +100,12 @@ func NewTurnLogger(id protocol.ThreadId) *TurnLogger {
 	}
 	return &TurnLogger{file: f}
 }
+
+// TurnLogsDirForTest exposes the resolved turn-log directory so tests can
+// locate the per-thread log files.
+// TurnLogsDirForTest 供测试获取解析后的轮次日志目录，用于定位按线程的
+// 日志文件。
+func TurnLogsDirForTest() string { return turnLogsDir() }
 
 // turnLogsDir finds the nearest .actx directory walking up from cwd and
 // turnLogsDir 从当前目录向上查找最近的 .actx 目录，
@@ -241,16 +253,23 @@ func (l *TurnLogger) LogRequest(p model.Prompt) {
 // printed for readability. It is wired via ModelClient.SetRequestTrace and
 // fires on the session goroutine right after LogRequest writes the header,
 // so the body always lands between its "Request #N" header and the first
-// SSE trail line of that request. Unlike writeSection, no truncation is
-// applied: the point is to see precisely what was sent.
+// SSE trail line of that request. The active config snapshot (see
+// SetConfigSummary) is printed right above the body so wiring mistakes
+// (wrong baseURL/model/api style) are visible in the same place. Unlike
+// writeSection, no truncation is applied: the point is to see precisely
+// what was sent.
 // LogRequestBody 记录发送给模型 API 的确切 JSON 请求体，并格式化输出便于
 // 阅读。它经由 ModelClient.SetRequestTrace 接入，在会话 goroutine 上、
 // LogRequest 写完头行之后立即触发，因此请求体总是位于其 "Request #N"
-// 头行与该请求的首条 SSE 轨迹行之间。与 writeSection 不同，此处不做
-// 截断：目的正是查看实际发送的完整内容。
+// 头行与该请求的首条 SSE 轨迹之间。当前配置快照（见 SetConfigSummary）
+// 会打印在请求体上方，使接线错误（baseURL/模型/协议不对）在同处可见。
+// 与 writeSection 不同，此处不做截断：目的正是查看实际发送的完整内容。
 func (l *TurnLogger) LogRequestBody(raw []byte) {
 	if l == nil {
 		return
+	}
+	if l.configSummary != "" {
+		l.writeSection("config", l.configSummary)
 	}
 	var pretty bytes.Buffer
 	if err := json.Indent(&pretty, raw, "", "  "); err != nil {
@@ -258,6 +277,37 @@ func (l *TurnLogger) LogRequestBody(raw []byte) {
 		pretty.Write(raw)
 	}
 	l.writeSection("request body", pretty.String())
+}
+
+// SetConfigSummary stores a pretty-printed snapshot of the active config
+// (model, provider, effective base URL, api style, policies...). It is
+// printed above every "[request body]" section by LogRequestBody.
+// SetConfigSummary 保存当前生效配置的格式化快照（模型、供应商、实际
+// baseURL、协议、策略等），由 LogRequestBody 打印在每段
+// "[request body]" 上方。
+func (l *TurnLogger) SetConfigSummary(summary string) {
+	if l == nil {
+		return
+	}
+	l.configSummary = summary
+}
+
+// setTurnLogConfig builds the config snapshot (the whole Config plus the
+// effective base URL actually used by the model client) and stores it on
+// the logger. Safe on a nil logger or config.
+// setTurnLogConfig 构建配置快照（完整 Config 加上模型客户端实际使用的
+// baseURL）并保存到日志器。日志器或配置为 nil 时安全跳过。
+func setTurnLogConfig(l *TurnLogger, cfg *config.Config, baseURL string) {
+	if l == nil || cfg == nil {
+		return
+	}
+	view := struct {
+		*config.Config
+		EffectiveBaseURL string `json:"effective_base_url"`
+	}{Config: cfg, EffectiveBaseURL: baseURL}
+	if data, err := json.MarshalIndent(view, "", "  "); err == nil {
+		l.SetConfigSummary(string(data))
+	}
 }
 
 // turnLogSep is the heavy separator line between turns (60 chars).

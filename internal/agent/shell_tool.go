@@ -236,7 +236,8 @@ You are running on Windows. The shell tool executes commands via PowerShell.
 - The shell tool already runs inside PowerShell. Never wrap commands in powershell -Command, pwsh, or cmd /c — the nested invocation mangles quoting and $variables. Call cmdlets directly.
 - $() subexpressions, pipes and backtick line continuation work; use double quotes for string interpolation, single quotes for literal strings.
 - Start background/GUI processes with Start-Process -WindowStyle Hidden.
-- Path separator is backslash (\).`
+- Path separator is backslash (\).
+- Tool-call arguments are parsed as JSON, so Windows paths need extra escaping: write every backslash as \\ and every inner double quote as \". Example: {"command": ["Get-Content -LiteralPath \"C:\\Users\\file.md\" -Raw"]}. Unescaped values make the JSON invalid and the call fails.`
 	}
 	return `# Platform
 

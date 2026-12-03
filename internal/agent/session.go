@@ -577,6 +577,12 @@ func (s *Session) executeToolCall(ctx context.Context, turnID protocol.TurnId, i
 
 	s.logger.Info("executing tool call", "tool", item.Name, "call_id", item.CallID)
 
+	// Announce the tool call to UI consumers: tool name plus its raw JSON
+	// arguments, so terminals can render "function_call: web_search {...}".
+	// 向 UI 消费方通告工具调用：工具名加原始 JSON 参数，
+	// 使终端可渲染 "function_call: web_search {...}"。
+	s.sendEvent(protocol.ToolCallBeginEvent(turnID, item.CallID, item.Name, item.Arguments))
+
 	// Parse arguments if needed for cwd.
 	// 根据需要解析参数以获取 cwd。
 	var args struct {
@@ -612,6 +618,13 @@ func (s *Session) executeToolCall(ctx context.Context, turnID protocol.TurnId, i
 	} else {
 		s.turnLog.LogItem(output.ToResponseItem(item.CallID))
 	}
+	// Report the tool result to UI consumers (same text the model receives).
+	// 把工具结果上报给 UI 消费方（与模型收到的文本一致）。
+	resultText := output.LogPreview()
+	if err != nil {
+		resultText = "error: " + err.Error()
+	}
+	s.sendEvent(protocol.ToolCallEndEvent(turnID, item.CallID, item.Name, resultText))
 	return output, err
 }
 
@@ -640,7 +653,13 @@ func ShellToolSpec() model.ToolSpec {
 		"required": []string{"command"},
 	}
 	paramsJSON, _ := json.Marshal(params)
-	return model.NewFunctionTool("shell", "Execute a shell command.", paramsJSON)
+	return model.NewFunctionTool("shell",
+		"Execute a shell command. The arguments must be ONE strictly valid JSON object: "+
+			"every value is a JSON string in double quotes, with inner double quotes escaped as \\\" "+
+			"and backslashes escaped as \\\\. "+
+			"Example: {\"command\": [\"Get-Content -LiteralPath \\\"C:\\\\Users\\\\file.md\\\" -Raw\"]}. "+
+			"Never emit raw unquoted text as a JSON value.",
+		paramsJSON)
 }
 
 // ApplyPatchToolSpec returns the tool spec for the apply_patch tool.

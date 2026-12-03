@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 
 	"github.com/H-H1/actx/internal/config"
@@ -115,6 +116,17 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 		args.ModelClient = model.NewModelClient(args.APIKey, args.Config.Model, args.BaseURL)
 		args.ModelClient.SetAPIStyle(args.Config.APIStyle)
 	}
+	// Provider-specific top-level request fields (e.g. reasoning knobs)
+	// from providers.json ride along on every request.
+	// providers.json 中供应商特有的顶层请求字段（如推理参数）随每个请求发送。
+	args.ModelClient.SetExtraParams(args.Config.ModelExtraParams)
+	// Model-level reasoning effort (low/medium/high) overrides per-turn
+	// defaults on both wire formats.
+	// 模型级推理强度（low/medium/high）在两种传输格式上覆盖按轮次默认值。
+	args.ModelClient.SetReasoningEffort(args.Config.ModelReasoningEffort)
+	// Reasoning summary preference rides on the reasoning object too.
+	// 推理摘要偏好同样随 reasoning 对象发送。
+	args.ModelClient.SetReasoningSummary(args.Config.ModelReasoningSummary)
 	// Fall back to an empty registry if none was provided.
 	// 如果未提供注册表，则回退到空注册表。
 	if args.Registry == nil {
@@ -211,11 +223,18 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 	// 每段对话（窗口/任务）一个文件。线程内的每次提交都追加到同一文件，
 	// 各自带 Turn 横幅；文件无法创建时为 nil（写入被静默跳过）。
 	session.turnLog = NewTurnLogger(session.threadID)
+	// Snapshot the active config (model/provider/baseURL/api style/
+	// policies) into the turn logger so every "[request body]" section is
+	// preceded by a "[config]" section — wiring mistakes become obvious
+	// when reading the log.
+	// 把当前生效配置（模型/供应商/baseURL/协议/策略）的快照注入轮次
+	// 日志器，使每段 "[request body]" 上方都有 "[config]" 段——读日志
+	// 时接线错误一目了然。
+	setTurnLogConfig(session.turnLog, args.Config, args.BaseURL)
 	// Log the exact wire request body of every model call into the thread
 	// log (see TurnLogger.LogRequestBody).
 	// 把每次模型调用的确切线上请求体记入线程日志（见 TurnLogger.LogRequestBody）。
-	args.ModelClient.SetRequestTrace(session.turnLog.LogRequestBody)
-	// Link the session into the facade.
+	args.ModelClient.SetRequestTrace(session.turnLog.LogRequestBody)	// Link the session into the facade.
 	// 把 session 挂到门面上。
 	ACTX.session = session
 
@@ -354,7 +373,26 @@ func (c *ACTX) submissionLoop(ctx context.Context) {
 		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
-			c.handleSubmission(ctx, sub)
+			// A panic inside a turn (tool bug, malformed provider payload
+			// slipping past the stream guards, etc.) must degrade to a
+			// stream error — an unrecovered panic in ANY goroutine kills
+			// the whole process. The turnDone signal below still fires so
+			// the loop can start the next turn.
+			// 轮次内部的 panic（工具缺陷、绕过流守卫的供应商畸形载荷等）
+			// 必须降级为流错误——任何 goroutine 中未恢复的 panic 都会
+			// 杀死整个进程。下方的 turnDone 信号仍会发出，使循环可以
+			// 启动下一个轮次。
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						c.session.logger.Error("turn panicked",
+							"panic", r, "stack", string(debug.Stack()))
+						c.session.sendEvent(protocol.StreamErrorEvent(
+							"", fmt.Sprintf("internal error: %v", r)))
+					}
+				}()
+				c.handleSubmission(ctx, sub)
+			}()
 			// Signal the loop; the buffered channel guarantees this never
 			// blocks even if the loop is momentarily busy.
 			// 通知循环；缓冲通道保证即使循环暂时忙碌也不会阻塞。

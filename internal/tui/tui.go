@@ -655,6 +655,20 @@ func (m *Model) handleEvent(ev protocol.Event) (tea.Model, tea.Cmd) {
 		m.addMessage("command", fmt.Sprintf("$ %s", cmdStr))
 		return m, m.pollEvents()
 
+	case protocol.EvToolCallBegin:
+		// Render the function call: tool name plus its raw JSON arguments.
+		// 渲染函数调用：工具名加原始 JSON 参数。
+		m.addMessage("command", fmt.Sprintf("function_call: %s\n%s", msg.ToolName, msg.Arguments))
+		return m, m.pollEvents()
+
+	case protocol.EvToolCallEnd:
+		// Render the tool result right below the call.
+		// 在调用下方渲染工具结果。
+		if msg.Message != "" {
+			m.addMessage("output", strings.TrimRight(msg.Message, "\n"))
+		}
+		return m, m.pollEvents()
+
 	case protocol.EvExecCommandEnd:
 		if msg.Output != "" {
 			m.addMessage("output", strings.TrimRight(msg.Output, "\n"))

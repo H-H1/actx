@@ -63,6 +63,9 @@ func SpawnSubAgent(args SubAgentArgs) (*SubAgent, error) {
 
 	client := model.NewModelClient(args.APIKey, args.Config.Model, args.BaseURL)
 	client.SetAPIStyle(args.Config.APIStyle)
+	client.SetExtraParams(args.Config.ModelExtraParams)
+	client.SetReasoningEffort(args.Config.ModelReasoningEffort)
+	client.SetReasoningSummary(args.Config.ModelReasoningSummary)
 
 	if args.Registry == nil {
 		args.Registry = tools.NewToolRegistry()
@@ -100,6 +103,9 @@ func SpawnSubAgent(args SubAgentArgs) (*SubAgent, error) {
 	// 子代理即独立任务：在同一个 .actx/logs/ 目录下拥有以自己的
 	// 线程 ID 命名的专属日志文件，与父对话的文件相互独立。
 	session.turnLog = NewTurnLogger(session.threadID)
+	// Same config snapshot as the parent session.
+	// 与父会话相同的配置快照。
+	setTurnLogConfig(session.turnLog, args.Config, args.BaseURL)
 	// Same wire-body tracing as the parent session.
 	// 与父会话相同的线上请求体记录。
 	client.SetRequestTrace(session.turnLog.LogRequestBody)

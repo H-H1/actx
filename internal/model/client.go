@@ -125,6 +125,79 @@ type ModelClient struct {
 	// 接入线程日志。它在调用方 goroutine 上、任何事件流出之前被调用，
 	// 因此与其余 turnLog 写入之间的顺序有保证。
 	requestTrace func(raw []byte)
+	// extraParams holds provider-specific top-level fields (e.g. reasoning
+	// knobs: {"reasoning":{"enabled":true}}, {"reasoning_effort":"high"},
+	// {"enable_thinking":true}) merged into every request body. Set via
+	// SetExtraParams.
+	// extraParams 保存供应商特有的顶层字段（如推理开关：
+	// {"reasoning":{"enabled":true}}、{"reasoning_effort":"high"}、
+	// {"enable_thinking":true}），合并进每个请求体。通过 SetExtraParams 设置。
+	extraParams json.RawMessage
+	// reasoningEffort is the reasoning effort (none/low/medium/high)
+	// applied to requests: chat path sends reasoning.effort, responses
+	// path overrides reasoning.effort. Empty means "not configured".
+	// reasoningEffort 是应用到请求的推理强度（none/low/medium/high）：
+	// chat 路径发送 reasoning.effort，responses 路径覆盖 reasoning.effort。
+	// 留空表示未配置。
+	reasoningEffort string
+	// reasoningSummary controls the returned reasoning summary
+	// (auto/concise/detailed); empty means "not configured".
+	// reasoningSummary 控制返回的推理摘要（auto/concise/detailed）；
+	// 留空表示未配置。
+	reasoningSummary string
+}
+
+// SetReasoningEffort stores the model-level reasoning effort override.
+// SetReasoningEffort 保存模型级推理强度覆盖值。
+func (c *ModelClient) SetReasoningEffort(effort string) {
+	c.reasoningEffort = effort
+}
+
+// SetReasoningSummary stores the model-level reasoning summary preference.
+// SetReasoningSummary 保存模型级推理摘要偏好。
+func (c *ModelClient) SetReasoningSummary(summary string) {
+	c.reasoningSummary = summary
+}
+
+// SetExtraParams stores provider-specific top-level request fields that are
+// deep-merged into every request body (existing body keys win nothing:
+// extras override). Invalid JSON is ignored.
+// SetExtraParams 保存供应商特有的顶层请求字段，深合并进每个请求体
+// （extra 覆盖同名键）。非法 JSON 会被忽略。
+func (c *ModelClient) SetExtraParams(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var probe map[string]any
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return
+	}
+	c.extraParams = raw
+}
+
+// mergeExtra merges the configured extraParams into a marshaled JSON body
+// and returns the combined body.
+// mergeExtra 将配置的 extraParams 合并进已序列化的 JSON 请求体并返回。
+func (c *ModelClient) mergeExtra(body []byte) []byte {
+	if len(c.extraParams) == 0 {
+		return body
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return body
+	}
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(c.extraParams, &extra); err != nil {
+		return body
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	merged, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return merged
 }
 
 // NewModelClient creates a ModelClient configured to talk to the given model.
@@ -230,6 +303,20 @@ type ResponseEvent struct {
 	Trail string
 }
 
+// chatReasoning is the reasoning control object in the request body.
+// chatReasoning 是请求体中的推理控制对象。
+type chatReasoning struct {
+	// Effort is the reasoning effort: "none" disables reasoning, or
+	// "low"/"medium"/"high".
+	// Effort 是推理强度："none" 关闭推理，或 "low"/"medium"/"high"。
+	Effort string `json:"effort,omitempty"`
+	// Summary controls whether a reasoning summary is returned
+	// ("auto"/"concise"/"detailed" where supported).
+	// Summary 控制是否返回推理摘要（在支持时为 "auto"/"concise"/
+	// "detailed"）。
+	Summary string `json:"summary,omitempty"`
+}
+
 // chatRequest is the JSON body sent to the /chat/completions endpoint.
 // chatRequest 是发送到 /chat/completions 端点的 JSON 请求体。
 type chatRequest struct {
@@ -242,6 +329,11 @@ type chatRequest struct {
 	// Tools is the tool definitions available to the model.
 	// Tools 是模型可用的工具定义。
 	Tools []chatToolDef `json:"tools,omitempty"`
+	// Reasoning carries the reasoning object ({"effort","summary"}) for
+	// reasoning-capable models; nil omits the field entirely.
+	// Reasoning 携带 reasoning 对象（{"effort","summary"}），供支持推理的
+	// 模型使用；为 nil 时整个字段不发送。
+	Reasoning *chatReasoning `json:"reasoning,omitempty"`
 	// Stream indicates whether the response should be streamed.
 	// Stream 指示响应是否应流式返回。
 	Stream bool `json:"stream"`
@@ -426,11 +518,16 @@ func (c *ModelClient) Stream(ctx context.Context, prompt Prompt) (<-chan Respons
 
 	// Assemble the request body; Stream=true enables SSE streaming.
 	// 组装请求体；Stream=true 启用 SSE 流式返回。
+	var reasoning *chatReasoning
+	if c.reasoningEffort != "" || c.reasoningSummary != "" {
+		reasoning = &chatReasoning{Effort: c.reasoningEffort, Summary: c.reasoningSummary}
+	}
 	reqBody := chatRequest{
-		Model:    model,
-		Messages: messages,
-		Tools:    tools,
-		Stream:   true,
+		Model:     model,
+		Messages:  messages,
+		Tools:     tools,
+		Reasoning: reasoning,
+		Stream:    true,
 	}
 
 	// Serialize the request body to JSON.
@@ -439,6 +536,7 @@ func (c *ModelClient) Stream(ctx context.Context, prompt Prompt) (<-chan Respons
 	if err != nil {
 		return nil, fmt.Errorf("marshal request body: %w", err)
 	}
+	raw = c.mergeExtra(raw)
 
 	// Build the endpoint URL (trim any trailing slash to avoid "//") and
 	// create a POST request bound to ctx so cancellation propagates to the
@@ -498,6 +596,19 @@ func (c *ModelClient) Stream(ctx context.Context, prompt Prompt) (<-chan Respons
 		// HTTP 响应体和 events 通道。
 		defer resp.Body.Close()
 		defer close(events)
+		// Last-resort guard: a malformed provider event must degrade to a
+		// stream error, never take the whole process down. Registered last
+		// so it runs BEFORE close(events) (LIFO) and can still emit.
+		// 最后防线：供应商的畸形事件必须降级为流错误，绝不能拖垮整个
+		// 进程。最后注册，因而按 LIFO 先于 close(events) 执行，仍可发事件。
+		defer func() {
+			if r := recover(); r != nil {
+				select {
+				case <-ctx.Done():
+				case events <- ResponseEvent{Type: EventError, Err: fmt.Errorf("chat stream panic: %v", r)}:
+				}
+			}
+		}()
 
 		// contentBuf accumulates text deltas until finish_reason "stop"
 		// (or stream end) finalizes them into an assistant message item.
