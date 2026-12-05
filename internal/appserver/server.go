@@ -21,6 +21,7 @@ import (
 	"github.com/H-H1/actx/internal/config"
 	"github.com/H-H1/actx/internal/login"
 	"github.com/H-H1/actx/internal/protocol"
+	"github.com/H-H1/actx/internal/rollout"
 	"github.com/H-H1/actx/internal/tools"
 )
 
@@ -80,6 +81,11 @@ type Server struct {
 	// pendingApprovals maps server request ids to pending approval requests.
 	// pendingApprovals 将服务器请求 id 映射到待决审批请求。
 	pendingApprovals map[int64]*pendingApproval
+	// launchID is a per-process random id reported via initialize; the
+	// frontend compares it to detect an app-server restart.
+	// launchID 是每进程随机 id，经 initialize 上报；前端比对以检测
+	// app-server 重启。
+	launchID string
 }
 
 // pendingApproval tracks a server-initiated approval request awaiting the
@@ -161,6 +167,7 @@ func New(cfg *config.Config, apiKey, baseURL string) *Server {
 		baseURL:          baseURL,
 		threads:          make(map[string]*threadState),
 		pendingApprovals: make(map[int64]*pendingApproval),
+		launchID:         fmt.Sprintf("%x", time.Now().UnixNano())+fmt.Sprintf("%x", os.Getpid()),
 	}
 	// The legacy <cwd>/.actx/config.json is deprecated for the desktop
 	// app: restore the last activated provider from providers.json so the
@@ -188,10 +195,6 @@ func (s *Server) hydrateActiveProvider() {
 	cfg := *s.cfg
 	cfg.ModelProvider = store.Active
 	cfg.BaseURL = entry.BaseURL
-	cfg.APIStyle = entry.APIStyle
-	if cfg.APIStyle == "" {
-		cfg.APIStyle = "chat"
-	}
 	if len(entry.Models) > 0 {
 		cfg.Models = append([]string(nil), entry.Models...)
 		known := false
@@ -220,9 +223,27 @@ func (s *Server) hydrateActiveProvider() {
 	cfg.ModelExtraParams = entry.ExtraParams
 	cfg.ModelReasoningEffort = entry.ReasoningEffort
 	cfg.ModelReasoningSummary = entry.ReasoningSummary
+	applyAgentParams(&cfg, entry)
 	s.cfg = &cfg
 	s.apiKey = entry.APIKey
 	s.baseURL = entry.BaseURL
+}
+
+// applyAgentParams copies the provider's optional agent parameters
+// (system prompt, web search, context window) onto the config;
+// unset values keep the current defaults.
+// applyAgentParams 把供应商的可选 agent 参数（系统提示词、
+// 网络搜索、上下文窗口）应用到配置；未设置的字段保持当前默认。
+func applyAgentParams(cfg *config.Config, entry *ModelProviderEntry) {
+	if entry.BaseInstructions != "" {
+		cfg.BaseInstructions = entry.BaseInstructions
+	}
+	if entry.ToolsWebSearch != nil {
+		cfg.ToolsWebSearch = *entry.ToolsWebSearch
+	}
+	if entry.ModelContextWindow > 0 {
+		cfg.ModelContextWindow = entry.ModelContextWindow
+	}
 }
 
 // Run starts the read-dispatch loop. It blocks until stdin is closed or
@@ -448,7 +469,9 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 	case "thread/start":
 		s.handleThreadStart(ctx, id, params)
 	case "thread/resume":
-		s.handleThreadResume(id, params)
+		s.handleThreadResume(ctx, id, params)
+	case "thread/delete":
+		s.handleThreadDelete(id, params)
 	case "thread/archive":
 		s.handleThreadArchive(id, params)
 	case "thread/unarchive":
@@ -560,6 +583,12 @@ func (s *Server) handleInitialize(id json.RawMessage, params json.RawMessage) {
 		ACTXHome:       s.cfg.ACTXHome,
 		PlatformFamily: platformFamily,
 		PlatformOS:     platformOS,
+		// Per-process launch id: the frontend compares it with the stored
+		// one to detect an app-server restart (all in-memory threads are
+		// gone) and silently rebuild conversations on the next send.
+		// 每进程启动 id：前端与保存值比对以检测 app-server 重启（内存
+		// 线程全部失效），下次发送时静默重建会话。
+		LaunchID: s.launchID,
 	}
 	s.sendResponse(id, resp)
 }
@@ -613,8 +642,11 @@ func (s *Server) handleThreadRead(id json.RawMessage, params json.RawMessage) {
 }
 
 // spawnThread spawns an ACTX agent for a new thread and records its state.
-// spawnThread 为新线程启动 ACTX 代理并记录其状态。
-func (s *Server) spawnThread(ctx context.Context, threadCfg *config.Config, threadID, cwd string, legacy bool) (*threadState, error) {
+// history, when non-nil, seeds the conversation with previously persisted
+// items (rollout resume) so the model sees the earlier turns.
+// spawnThread 为新线程启动 ACTX 代理并记录其状态。history 非空时用先前
+// 持久化的条目预置对话（rollout 恢复），使模型看到此前的轮次。
+func (s *Server) spawnThread(ctx context.Context, threadCfg *config.Config, threadID, cwd string, legacy bool, history []protocol.ResponseItem) (*threadState, error) {
 	// Build the tool registry with all built-in tools.
 	// 构建含全部内置工具的工具注册表。
 	registry := tools.NewToolRegistry()
@@ -627,6 +659,15 @@ func (s *Server) spawnThread(ctx context.Context, threadCfg *config.Config, thre
 		APIKey:   s.apiKey,
 		BaseURL:  s.baseURL,
 		Registry: registry,
+		// Reuse the conversation id as the thread id so the per-thread
+		// log (~/.ACTX/logs/<id>.log) and rollout are findable by the
+		// saved id — and the log continues appending across restarts.
+		// 会话 id 复用为线程 id，使日志（~/.ACTX/logs/<id>.log）与
+		// rollout 可由保存的 id 找到——重启后续写同一个日志文件。
+		ThreadID: threadID,
+		// Restored history (nil for fresh threads).
+		// 恢复的历史（新线程为 nil）。
+		History: history,
 	})
 	if err != nil {
 		return nil, err
@@ -702,7 +743,7 @@ func (s *Server) handleThreadStart(ctx context.Context, id json.RawMessage, para
 		cwd = s.cfg.Cwd
 	}
 
-	ts, err := s.spawnThread(ctx, threadCfg, threadID, cwd, false)
+	ts, err := s.spawnThread(ctx, threadCfg, threadID, cwd, false, nil)
 	if err != nil {
 		s.sendError(id, ErrCodeInternal, fmt.Sprintf("failed to spawn agent: %v", err))
 		return
@@ -720,7 +761,17 @@ func (s *Server) handleThreadStart(ctx context.Context, id json.RawMessage, para
 	})
 }
 
-func (s *Server) handleThreadResume(id json.RawMessage, params json.RawMessage) {
+// handleThreadResume resumes a thread. A thread still in memory resumes
+// as-is; otherwise the rollout on disk (<ACTXHome>/rollouts/<id>.json) is used
+// to rebuild it: the agent respawns with the SAME thread id — so the
+// per-thread log (~/.ACTX/logs/<id>.log) keeps appending — and the model
+// context is re-seeded with the persisted items, using the CURRENTLY
+// active provider configuration.
+// handleThreadResume 恢复线程。仍在内存中的线程原样恢复；否则用磁盘上
+// 的 rollout（<ACTXHome>/rollouts/<id>.json）重建：代理以相同的线程 id 重启
+// ——因此按线程的日志（~/.ACTX/logs/<id>.log）继续追加——模型上下文用
+// 持久化的条目重新灌入，并采用【当前激活】的供应商配置。
+func (s *Server) handleThreadResume(ctx context.Context, id json.RawMessage, params json.RawMessage) {
 	var p ThreadResumeParams
 	if err := json.Unmarshal(params, &p); err != nil {
 		s.sendError(id, ErrCodeInvalidParams, "invalid thread/resume params")
@@ -732,14 +783,71 @@ func (s *Server) handleThreadResume(id json.RawMessage, params json.RawMessage) 
 	s.mu.Unlock()
 
 	if !ok {
-		s.sendError(id, ErrCodeInternal, fmt.Sprintf("thread not found: %s", p.ThreadID))
-		return
+		// Not in memory (fresh app-server process): rebuild from disk.
+		// 内存中没有（新起的 app-server 进程）：从磁盘重建。
+		ro, err := rollout.Load(filepath.Join(s.cfg.ACTXHome, "rollouts"), p.ThreadID)
+		if err != nil || len(ro.Entries) == 0 {
+			s.sendError(id, ErrCodeInternal, fmt.Sprintf("thread not found: %s", p.ThreadID))
+			return
+		}
+		items := make([]protocol.ResponseItem, 0, len(ro.Entries))
+		for _, e := range ro.Entries {
+			items = append(items, e.Item)
+		}
+		// Current active provider config wins; only the saved cwd (and an
+		// explicit model override) is honoured from the rollout/request.
+		// 以当前激活供应商配置为准；仅采纳 rollout 中保存的 cwd（以及
+		// 请求里显式指定的模型覆盖）。
+		threadCfg := *s.cfg
+		if ro.Meta.Cwd != "" {
+			threadCfg.Cwd = ro.Meta.Cwd
+		}
+		if p.Cwd != "" {
+			threadCfg.Cwd = p.Cwd
+		}
+		if p.Model != "" {
+			threadCfg.Model = p.Model
+		}
+		cwd := threadCfg.Cwd
+		ts, err = s.spawnThread(ctx, &threadCfg, p.ThreadID, cwd, p.Legacy, items)
+		if err != nil {
+			s.sendError(id, ErrCodeInternal, fmt.Sprintf("failed to resume thread: %v", err))
+			return
+		}
 	}
 
 	resp := ThreadResumeResponse{
 		Thread: s.threadStateToThread(ts),
 	}
 	s.sendResponse(id, resp)
+}
+
+// handleThreadDelete removes a thread's persisted rollout and per-thread
+// log from disk. It is used when the client deletes the workspace the
+// conversation belonged to. An in-memory thread is dropped from the map
+// without a graceful shutdown (best effort).
+// handleThreadDelete 从磁盘移除线程的持久化 rollout 与按线程日志。
+// 客户端删除会话所属工作区时使用。内存中的线程会尽力从映射中移除
+// （不做优雅关闭）。
+func (s *Server) handleThreadDelete(id json.RawMessage, params json.RawMessage) {
+	var p ThreadReadParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		s.sendError(id, ErrCodeInvalidParams, "invalid thread/delete params")
+		return
+	}
+
+	rolloutDir := filepath.Join(s.cfg.ACTXHome, "rollouts")
+	if err := rollout.DeleteSession(rolloutDir, p.ThreadID); err != nil {
+		s.sendError(id, ErrCodeInternal, fmt.Sprintf("delete rollout: %v", err))
+		return
+	}
+	_ = os.Remove(filepath.Join(s.cfg.ACTXHome, "logs", p.ThreadID+".log"))
+
+	s.mu.Lock()
+	delete(s.threads, p.ThreadID)
+	s.mu.Unlock()
+
+	s.sendResponse(id, map[string]any{})
 }
 
 func (s *Server) handleThreadArchive(id json.RawMessage, params json.RawMessage) {
@@ -1080,9 +1188,6 @@ type ModelProviderEntry struct {
 	// BaseURL is the OpenAI-compatible endpoint.
 	// BaseURL 是 OpenAI 兼容端点。
 	BaseURL string `json:"baseUrl"`
-	// APIStyle is the wire format, "chat" or "responses".
-	// APIStyle 是传输协议格式，"chat" 或 "responses"。
-	APIStyle string `json:"apiStyle"`
 	// Models lists the model ids offered by this provider.
 	// Models 列出该供应商提供的模型 id。
 	Models []string `json:"models"`
@@ -1114,6 +1219,18 @@ type ModelProviderEntry struct {
 	// ReasoningSummary 是启用该供应商时应用的推理摘要偏好
 	// （auto/concise/detailed）；留空保持默认。
 	ReasoningSummary string `json:"reasoningSummary,omitempty"`
+	// BaseInstructions overrides the system prompt when set; empty keeps
+	// the built-in default.
+	// BaseInstructions 非空时覆盖系统提示词；留空使用内置默认。
+	BaseInstructions string `json:"baseInstructions,omitempty"`
+	// ToolsWebSearch enables/disables the web_search tool; nil keeps the
+	// default (disabled).
+	// ToolsWebSearch 启用/禁用 web_search 工具；nil 保持默认（禁用）。
+	ToolsWebSearch *bool `json:"toolsWebSearch,omitempty"`
+	// ModelContextWindow overrides the context window token limit when
+	// non-zero; zero keeps the default.
+	// ModelContextWindow 非零时覆盖上下文窗口 token 上限；零保持默认。
+	ModelContextWindow int `json:"modelContextWindow,omitempty"`
 }
 
 // providerStore is the on-disk shape of <ACTXHome>/providers.json.
@@ -1191,13 +1308,21 @@ func (s *Server) handleModelProviderList(id json.RawMessage, _ json.RawMessage) 
 			if saved.ReasoningSummary != "" {
 				entry["reasoningSummary"] = saved.ReasoningSummary
 			}
+			if saved.BaseInstructions != "" {
+				entry["baseInstructions"] = saved.BaseInstructions
+			}
+			if saved.ToolsWebSearch != nil {
+				entry["toolsWebSearch"] = *saved.ToolsWebSearch
+			}
+			if saved.ModelContextWindow > 0 {
+				entry["modelContextWindow"] = saved.ModelContextWindow
+			}
 		}
 		providers = append(providers, entry)
 	}
 	s.sendResponse(id, map[string]any{
-		"providers":    providers,
-		"activeModel":  s.cfg.Model,
-		"activeApiSty": s.cfg.APIStyle,
+		"providers":   providers,
+		"activeModel": s.cfg.Model,
 	})
 }
 
@@ -1213,9 +1338,6 @@ type ModelProviderSaveParams struct {
 	// BaseURL overrides the preset endpoint (required for "custom").
 	// BaseURL 覆盖预设端点（"custom" 时必填）。
 	BaseURL string `json:"baseUrl,omitempty"`
-	// APIStyle overrides the wire format; defaults to "chat".
-	// APIStyle 覆盖传输协议；默认 "chat"。
-	APIStyle string `json:"apiStyle,omitempty"`
 	// Model is the single model id to activate.
 	// Model 是要启用的单个模型 id。
 	Model string `json:"model,omitempty"`
@@ -1245,6 +1367,18 @@ type ModelProviderSaveParams struct {
 	// ReasoningSummary 是要保存/应用的推理摘要偏好（"auto"、"concise" 或
 	// "detailed"）；留空沿用已保存的值。
 	ReasoningSummary string `json:"reasoningSummary,omitempty"`
+	// BaseInstructions overrides the system prompt; empty keeps the
+	// stored/default one.
+	// BaseInstructions 覆盖系统提示词；留空沿用已保存/默认值。
+	BaseInstructions string `json:"baseInstructions,omitempty"`
+	// ToolsWebSearch enables/disables the web_search tool; nil keeps the
+	// stored/default one.
+	// ToolsWebSearch 启用/禁用 web_search 工具；nil 沿用已保存/默认值。
+	ToolsWebSearch *bool `json:"toolsWebSearch,omitempty"`
+	// ModelContextWindow overrides the context window; zero keeps the
+	// stored/default one.
+	// ModelContextWindow 覆盖上下文窗口；零沿用已保存/默认值。
+	ModelContextWindow int `json:"modelContextWindow,omitempty"`
 	// Activate switches the server's active provider/model when true.
 	// Activate 为 true 时切换服务端当前启用的供应商与模型。
 	Activate bool `json:"activate,omitempty"`
@@ -1277,7 +1411,7 @@ func (s *Server) handleModelProviderSave(id json.RawMessage, params json.RawMess
 	store := loadProviderStore(s.providersPath())
 	entry := store.Providers[p.Provider]
 	if entry == nil {
-		entry = &ModelProviderEntry{APIStyle: "chat", BaseURL: preset.BaseURL, Models: preset.Models}
+		entry = &ModelProviderEntry{BaseURL: preset.BaseURL, Models: preset.Models}
 	}
 	if p.APIKey != "" {
 		entry.APIKey = p.APIKey
@@ -1286,12 +1420,6 @@ func (s *Server) handleModelProviderSave(id json.RawMessage, params json.RawMess
 		entry.BaseURL = p.BaseURL
 	} else if entry.BaseURL == "" {
 		entry.BaseURL = preset.BaseURL
-	}
-	if p.APIStyle != "" {
-		entry.APIStyle = p.APIStyle
-	}
-	if entry.APIStyle == "" {
-		entry.APIStyle = "chat"
 	}
 	if p.Model != "" {
 		entry.Models = []string{p.Model}
@@ -1334,6 +1462,15 @@ func (s *Server) handleModelProviderSave(id json.RawMessage, params json.RawMess
 		s.sendError(id, ErrCodeInvalidParams, "reasoningSummary must be auto, concise or detailed")
 		return
 	}
+	if p.BaseInstructions != "" {
+		entry.BaseInstructions = p.BaseInstructions
+	}
+	if p.ToolsWebSearch != nil {
+		entry.ToolsWebSearch = p.ToolsWebSearch
+	}
+	if p.ModelContextWindow > 0 {
+		entry.ModelContextWindow = p.ModelContextWindow
+	}
 	if entry.APIKey == "" {
 		s.sendError(id, ErrCodeInvalidParams, "API key is required")
 		return
@@ -1360,7 +1497,6 @@ func (s *Server) handleModelProviderSave(id json.RawMessage, params json.RawMess
 		cfg := *s.cfg
 		cfg.ModelProvider = p.Provider
 		cfg.BaseURL = entry.BaseURL
-		cfg.APIStyle = entry.APIStyle
 		// Sync the fallback model list with the active provider so the
 		// whole config reflects one provider (no stale leftovers from an
 		// older config.json).
@@ -1387,6 +1523,7 @@ func (s *Server) handleModelProviderSave(id json.RawMessage, params json.RawMess
 		cfg.ModelExtraParams = entry.ExtraParams
 		cfg.ModelReasoningEffort = entry.ReasoningEffort
 		cfg.ModelReasoningSummary = entry.ReasoningSummary
+		applyAgentParams(&cfg, entry)
 		s.cfg = &cfg
 		s.mu.Unlock()
 	}

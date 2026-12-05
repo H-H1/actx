@@ -235,13 +235,6 @@ type Config struct {
 	// BaseURL 是 API 基础 URL，覆盖模型客户端的默认值。从 .actx/config.json 填充。
 	BaseURL string
 
-	// APIStyle selects the model API wire format: "chat" (/chat/completions,
-	// the default) or "responses" (/responses). Populated from
-	// .actx/config.json provider "api_style".
-	// APIStyle 选择模型 API 传输格式："chat"（/chat/completions，默认）或
-	// "responses"（/responses）。从 .actx/config.json 提供商的 "api_style" 填充。
-	APIStyle string
-
 	// ApprovalPolicy controls when the user is asked to approve commands.
 	// ApprovalPolicy 控制用户何时被要求批准命令。
 	ApprovalPolicy ApprovalPolicy
@@ -282,15 +275,6 @@ type Config struct {
 	// ToolsWebSearch enables the web search tool when true.
 	// ToolsWebSearch 为 true 时启用网络搜索工具。
 	ToolsWebSearch bool
-
-	// ToolsMode controls how tools are presented to the model.
-	// "api" (default) sends tools via the API tools parameter (requires
-	// function-calling support). "prompt" injects tool descriptions into
-	// the system prompt and parses tool calls from model text output.
-	// ToolsMode 控制工具如何呈现给模型。
-	// "api"（默认）通过 API tools 参数发送工具（需要函数调用支持）。
-	// "prompt" 将工具描述注入系统提示词，并从模型文本输出中解析工具调用。
-	ToolsMode string
 
 	// ModelExtraParams holds provider-specific top-level request fields
 	// (e.g. reasoning knobs) merged into every model request body. Set
@@ -691,7 +675,6 @@ func (b *ConfigBuilder) Build() (*Config, error) {
 		ACTXHome:           ACTXHome,
 		McpServers:         make(map[string]McpServerConfig),
 		ToolsWebSearch:     false,
-		ToolsMode:          "api",
 		History:            DefaultMaxHistoryLines,
 		ModelContextWindow: DefaultContextWindow,
 	}
@@ -793,9 +776,6 @@ func applyTomlToConfig(cfg *Config, t *tomlTable) {
 	if v, ok := t.getBool("tools.web_search"); ok {
 		cfg.ToolsWebSearch = v
 	}
-	if v, ok := t.getString("tools_mode"); ok {
-		cfg.ToolsMode = v
-	}
 	// Also accept top-level web_search for compatibility.
 	// 同时也接受顶层 web_search 以保持兼容性。
 	if v, ok := t.getBool("web_search"); ok {
@@ -874,8 +854,6 @@ func applyCLIOverrides(cfg *Config, overrides map[string]string) error {
 			cfg.SandboxPolicy = s
 		case "instructions":
 			cfg.UserInstructions = value
-		case "tools_mode":
-			cfg.ToolsMode = value
 		case "web_search", "tools.web_search":
 			b, err := strconv.ParseBool(value)
 			if err != nil {

@@ -10,21 +10,6 @@ import (
 	"github.com/H-H1/actx/internal/protocol"
 )
 
-// API style identifiers selecting the wire format used by Stream.
-// API 风格标识，选择 Stream 使用的传输格式。
-const (
-	// APIStyleChat routes requests to the /chat/completions endpoint
-	// (OpenAI-compatible Chat Completions, including DeepSeek's /v1 base).
-	// APIStyleChat 将请求路由到 /chat/completions 端点
-	// （OpenAI 兼容的 Chat Completions，包括 DeepSeek 的 /v1 基地址）。
-	APIStyleChat = "chat"
-	// APIStyleResponses routes requests to the /responses endpoint
-	// (OpenAI Responses API, including DeepSeek's Responses-compatible base).
-	// APIStyleResponses 将请求路由到 /responses 端点
-	// （OpenAI Responses API，包括 DeepSeek 的 Responses 兼容基地址）。
-	APIStyleResponses = "responses"
-)
-
 // responsesRequest is the JSON body sent to the /responses endpoint.
 // responsesRequest 是发送到 /responses 端点的 JSON 请求体。
 type responsesRequest struct {
@@ -217,17 +202,6 @@ type responsesContentBlock struct {
 	Text string `json:"text,omitempty"`
 }
 
-// SetAPIStyle selects the wire format used by Stream. An empty or unknown
-// value falls back to the Chat Completions format.
-// SetAPIStyle 选择 Stream 使用的传输格式。空值或未知值回退到
-// Chat Completions 格式。
-func (c *ModelClient) SetAPIStyle(style string) {
-	if style != APIStyleResponses {
-		style = APIStyleChat
-	}
-	c.apiStyle = style
-}
-
 // trailLineMax caps one aggregated trail line so merging cannot produce an
 // unboundedly long single line; output stays readable, parseable, and safe
 // for terminals and log systems.
@@ -289,10 +263,10 @@ func (a *trailAggregator) add(evType, text string, forceBreak bool) string {
 // streamResponses sends a prompt to the /responses endpoint and returns a
 // channel of ResponseEvent values parsed from the SSE stream. The channel
 // closes when the stream ends (response.completed / incomplete / failed or
-// EOF) or the context is cancelled. Contract mirrors Stream.
+// EOF) or the context is cancelled. Called by Stream.
 // streamResponses 向 /responses 端点发送提示，并返回从 SSE 流中解析出的
 // ResponseEvent 值通道。流结束（response.completed / incomplete / failed
-// 或 EOF）或 context 取消时通道关闭。契约与 Stream 一致。
+// 或 EOF）或 context 取消时通道关闭。由 Stream 调用。
 func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model string) (<-chan ResponseEvent, error) {
 	// Build the /responses request body from the prompt.
 	// 从提示构建 /responses 请求体。

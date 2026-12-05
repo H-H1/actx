@@ -18,9 +18,16 @@ type ContextManager struct {
 	// items is the in-memory list of conversation items sent to the model.
 	// items 是发送给模型的内存对话项列表。
 	items []protocol.ResponseItem
-	// version is the current version number, incremented on compaction or rollback.
-	// version 是当前版本号，在压缩或回滚时递增。
+	// version is the current version number, incremented on compaction and rollback.
+	// version 是当前版本号，在压缩和回滚时递增。
 	version int
+	// onAppend, when set, is invoked for every item appended via Append.
+	// The session uses it to mirror each appended item into the rollout
+	// recorder (persistent history). It runs outside the manager's lock.
+	// onAppend 非空时会为每次通过 Append 追加的条目调用。会话用它把
+	// 每个追加的条目同步写入 rollout 记录器（持久化历史）。它在管理器
+	// 锁外执行。
+	onAppend func(protocol.ResponseItem)
 }
 
 // NewContextManager creates a ContextManager initialized with the system
@@ -36,12 +43,30 @@ func NewContextManager(systemInstructions string) *ContextManager {
 	return cm
 }
 
+// SetOnAppend registers a callback invoked (outside the manager's lock)
+// for every subsequent Append. Pass nil to clear it.
+// SetOnAppend 注册一个回调，此后每次 Append 都会在（管理器锁外）调用它。
+// 传 nil 可清除。
+func (cm *ContextManager) SetOnAppend(fn func(protocol.ResponseItem)) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	cm.onAppend = fn
+}
+
 // Append adds a ResponseItem to the conversation history.
 // Append 向对话历史中添加一个 ResponseItem。
 func (cm *ContextManager) Append(item protocol.ResponseItem) {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
 	cm.items = append(cm.items, item)
+	fn := cm.onAppend
+	cm.mu.Unlock()
+	// Invoke outside the lock: the callback (rollout recorder) may be slow
+	// (disk I/O) and must never re-enter the manager while holding its lock.
+	// 在锁外调用：回调（rollout 记录器）可能较慢（磁盘 I/O），
+	// 且绝不能在持有管理器锁时重入管理器。
+	if fn != nil {
+		fn(item)
+	}
 }
 
 // Items returns a copy of the current conversation history.

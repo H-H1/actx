@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/H-H1/actx/internal/agent"
 	"github.com/H-H1/actx/internal/config"
 )
 
@@ -2015,7 +2014,7 @@ func newSpawnConfig(t *testing.T) *config.Config {
 // newSpawnServer 返回能够启动代理的已初始化服务器。
 func newSpawnServer(t *testing.T, stdout io.Writer) *Server {
 	t.Helper()
-	return &Server{
+	srv := &Server{
 		writer:  stdout,
 		cfg:     newSpawnConfig(t),
 		apiKey:  "test-key",
@@ -2025,6 +2024,28 @@ func newSpawnServer(t *testing.T, stdout io.Writer) *Server {
 		pendingApprovals: make(map[int64]*pendingApproval),
 		initialized:      true,
 	}
+	// Shut every spawned thread down when the test ends so the per-thread
+	// turn-log file handles are released — on Windows an open append
+	// handle makes t.TempDir cleanup (RemoveAll) fail.
+	// 测试结束时关闭所有线程，释放按线程轮次日志的文件句柄——Windows
+	// 上未关闭的追加句柄会让 t.TempDir 清理（RemoveAll）失败。
+	t.Cleanup(func() {
+		srv.mu.Lock()
+		threads := make([]*threadState, 0, len(srv.threads))
+		for _, ts := range srv.threads {
+			threads = append(threads, ts)
+		}
+		srv.mu.Unlock()
+		for _, ts := range threads {
+			// Fake thread states (built directly by tests) carry no agent.
+			// 测试直接构造的假线程状态没有代理实例。
+			if ts.ACTX == nil {
+				continue
+			}
+			ts.ACTX.Shutdown()
+		}
+	})
+	return srv
 }
 
 // TestThreadStartResponseShape verifies thread/start returns only {thread}
@@ -2544,7 +2565,7 @@ func TestLegacyInstructionsReachSystemPrompt(t *testing.T) {
 	// 等待线程轮次日志记录请求，然后确认标记出现在 [instructions] 段内。
 	// 注意日志文件名是内部线程 id（雪花号）而非会话 id，因此用唯一标记
 	// 扫描全部日志。
-	logsDir := agent.TurnLogsDirForTest()
+	logsDir := filepath.Join(server.cfg.ACTXHome, "logs")
 	deadline := time.Now().Add(3 * time.Second)
 	var found bool
 	for time.Now().Before(deadline) {

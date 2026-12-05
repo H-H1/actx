@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; img-src 'self' data: https:;">
+<title>ACTX</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- ============ 自定义标题栏 ============ -->
+<header id="titlebar">
+  <div class="tb-left">
+    <div class="tb-brand"><span class="tb-logo">a</span>ACTX</div>
+    <nav class="tb-menus">
+      <div class="tb-menu">
+        <button class="tb-menu-label">文件</button>
+        <div class="tb-dropdown">
+          <div class="tb-item" data-act="new-task">新建会话</div>
+          <div class="tb-item" data-toast="项目导入功能即将上线">导入项目…</div>
+          <div class="tb-item" data-act="quit">退出</div>
+        </div>
+      </div>
+      <div class="tb-menu">
+        <button class="tb-menu-label">编辑</button>
+        <div class="tb-dropdown">
+          <div class="tb-item" data-toast="撤销即将上线">撤销</div>
+          <div class="tb-item" data-act="clear-chat">清空当前视图</div>
+        </div>
+      </div>
+      <div class="tb-menu">
+        <button class="tb-menu-label">视图</button>
+        <div class="tb-dropdown">
+          <div class="tb-item" data-act="reload">重新加载界面</div>
+          <div class="tb-item" data-act="theme" id="menu-theme">切换主题（跟随系统）</div>
+        </div>
+      </div>
+      <div class="tb-menu">
+        <button class="tb-menu-label">帮助</button>
+        <div class="tb-dropdown">
+          <div class="tb-item" data-act="help">快捷键与调试说明</div>
+          <div class="tb-item" data-toast="ACTX Electron 0.1.0 · 对接 actx app-server">关于 ACTX</div>
+        </div>
+      </div>
+    </nav>
+  </div>
+  <div class="tb-right">
+    <button class="win-btn" id="btn-min" title="最小化">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>
+    </button>
+    <button class="win-btn" id="btn-max" title="最大化 / 还原">
+      <svg id="icon-max" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+      <svg id="icon-restore" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+    </button>
+    <button class="win-btn close" id="btn-close" title="关闭">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+</header>
+
+<div id="app">
+  <!-- ============ 左侧 Sidebar ============ -->
+  <aside id="sidebar">
+    <div class="side-tabs">
+      <button id="tab-code" class="active">编程</button>
+      <button id="tab-plugin">插件</button>
+    </div>
+
+    <div class="quick-actions">
+      <button class="qa-btn" id="qa-new" title="新建会话">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M12 8v8M8 12h8"/></svg>
+        新的任务
+      </button>
+      <button class="qa-btn" id="qa-ask" title="需要我">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v2M12 19v2M5 12H3M21 12h-2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M17.7 6.3l-1.4 1.4M7.7 16.3l-1.4 1.4"/><circle cx="12" cy="12" r="4"/></svg>
+        需要我
+      </button>
+      <button class="qa-btn" id="qa-search" title="搜索">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        搜索
+      </button>
+    </div>
+
+    <section>
+      <div class="side-title">工作区<button id="ws-add" class="side-add" title="新建工作区">+</button></div>
+      <ul id="workspace-list">
+        <li class="active" title="actx - 副本">actx - 副本</li>
+      </ul>
+    </section>
+
+    <section>
+      <div class="side-title">最近<button id="recent-add" class="side-add" title="新建任务（不指定文件夹，使用仓库根目录）">+</button></div>
+      <ul id="recent-list"></ul>
+    </section>
+
+    <section class="grow">
+      <div class="side-title">功能</div>
+      <div id="feature-grid" class="feature-grid">
+        <button class="feat" data-name="Repo Wiki">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          Repo Wiki
+        </button>
+        <button class="feat" data-name="知识库">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/></svg>
+          知识库
+        </button>
+        <button class="feat" data-name="站点">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20z"/></svg>
+          站点
+        </button>
+        <button class="feat" data-name="自动化">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+          自动化
+        </button>
+        <button class="feat" data-name="扩展">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          扩展
+        </button>
+        <button class="feat" data-name="更多">
+          <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+          更多
+        </button>
+      </div>
+    </section>
+
+    <div class="side-user">
+      <div class="avatar">H</div>
+      <div class="name">hyzcreate</div>
+      <button class="gear" id="btn-settings" title="设置">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ============ 主工作区 ============ -->
+  <main id="main">
+    <div id="conn-banner"></div>
+    <div id="error-bar"></div>
+
+    <div id="plugin-placeholder" class="hidden">
+      <div class="plugin-inner">
+        <div class="hero-logo">p</div>
+        <h2>插件中心</h2>
+        <p>插件面板正在开发中，敬请期待</p>
+      </div>
+    </div>
+
+    <!-- ============ 设置面板 ============ -->
+    <div id="settings-panel" class="hidden">
+      <div class="settings-inner">
+        <div class="hero-logo">⚙</div>
+        <h2>设置</h2>
+
+        <section class="settings-group">
+          <h3>外观</h3>
+          <div class="theme-cards">
+            <button class="theme-card" data-theme-choice="system">
+              <span class="theme-preview theme-preview-system"></span>
+              <span class="theme-name">跟随系统</span>
+              <span class="theme-desc">自动随 Windows 深浅色切换</span>
+            </button>
+            <button class="theme-card" data-theme-choice="dark">
+              <span class="theme-preview theme-preview-dark"></span>
+              <span class="theme-name">高压黑</span>
+              <span class="theme-desc">深邃炭黑 · 高对比</span>
+            </button>
+            <button class="theme-card" data-theme-choice="light">
+              <span class="theme-preview theme-preview-light"></span>
+              <span class="theme-name">高雅白</span>
+              <span class="theme-desc">暖象牙白 · 柔和对比</span>
+            </button>
+          </div>
+        </section>
+
+        <p class="settings-note">更多设置项开发中</p>
+      </div>
+    </div>
+
+    <div id="chat-scroll">
+      <div id="hero">
+        <div class="hero-logo">a</div>
+        <h1>不止于编程</h1>
+        <p>用 actx 创造了不起的事物</p>
+      </div>
+      <div id="messages"></div>
+      <div id="typing"><span></span><span></span><span></span></div>
+    </div>
+
+    <div id="composer">
+      <textarea id="prompt-input" rows="3" placeholder="长按鼠标语音输入文字"></textarea>
+      <div class="composer-row">
+        <button class="icon-btn" id="btn-attach" title="附件">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-at" title="上下文引用">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
+        </button>
+        <span class="composer-spacer"></span>
+        <button id="model-btn" class="mini-select model-btn" title="选择模型">
+          <span id="model-btn-label">加载中…</span><span class="model-caret">▾</span>
+        </button>
+        <button class="icon-btn" id="btn-mic" title="语音输入">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg>
+        </button>
+        <button id="btn-send" title="发送（Enter）/ 停止">
+          <svg id="icon-send" viewBox="0 0 24 24" fill="currentColor"><path d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>
+          <svg id="icon-stop" class="hidden" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="statusbar">
+      <span id="workspace-label">工作区：actx - 副本</span>
+      <span class="status-right"><span id="server-dot"></span><span id="server-state">连接中…</span><button id="btn-help" title="帮助与快捷键">?</button></span>
+    </div>
+    <div id="help-panel" class="hidden">
+      <h3>快捷键</h3>
+      <div><kbd>Enter</kbd> 发送消息</div>
+      <div><kbd>Shift + Enter</kbd> 换行</div>
+      <h3>协议调试提示</h3>
+      <div>· 子进程：<code>actx.exe app-server</code>（JSON-RPC over stdio）</div>
+      <div>· 可用环境变量 <code>ACTX_BIN</code> 指定 actx.exe 路径</div>
+      <div>· stderr 已透传到主进程控制台（终端启动可见）</div>
+      <div>· 审批请求走 <code>execCommandApproval</code> / <code>applyPatchApproval</code></div>
+      <div>· API Key 未配置时请先运行 <code>actx login</code></div>
+    </div>
+  </main>
+</div>
+
+<!-- 新建工作区面板 -->
+<div id="ws-modal" class="modal-overlay hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <span>新建工作区</span>
+      <button id="ws-close" class="modal-x" title="关闭">&times;</button>
+    </div>
+    <label class="modal-label">项目名称</label>
+    <input id="ws-name" class="modal-input" placeholder="输入项目名称" />
+    <label class="modal-label">当前设备本地工作目录</label>
+    <button id="ws-pick" class="modal-dir">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      <span id="ws-dir-text">添加本地文件夹</span>
+    </button>
+    <label class="modal-label">指令（可选）</label>
+    <input id="ws-instructions" class="modal-input" placeholder="工作区级指令，追加在系统指令之后" maxlength="500" />
+    <div class="modal-foot">
+      <button id="ws-cancel" class="modal-btn">取消</button>
+      <button id="ws-create" class="modal-btn primary">创建项目</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+<!-- 模型选择面板：模型列表 + 模型管理入口 -->
+<div id="model-panel" class="model-panel hidden">
+  <div id="model-items"></div>
+  <div class="model-panel-foot"><button id="open-model-mgr">⚙ 模型管理</button></div>
+</div>
+<!-- 模型管理：选择供应商，填 API Key -->
+<div id="mp-modal" class="modal-overlay hidden">
+  <div class="modal">
+    <div class="modal-head"><span>模型管理</span><button id="mp-close" class="modal-x" title="关闭">&times;</button></div>
+    <label class="modal-label">模型厂商</label>
+    <select id="mp-provider" class="modal-input"></select>
+    <div id="mp-form">
+      <div class="mp-field">
+        <label class="modal-label">API Key</label>
+        <input id="mp-key" class="modal-input" type="password" placeholder="粘贴 API Key" autocomplete="off" />
+      </div>
+      <div class="mp-field">
+        <label class="modal-label">接口地址</label>
+        <input id="mp-baseurl" class="modal-input" />
+      </div>
+      <div class="mp-field">
+        <label class="modal-label">模型 ID</label>
+        <input id="mp-model" class="modal-input" placeholder="例如 deepseek-chat" />
+      </div>
+      <div class="mp-field">
+        <label class="modal-label">审批策略</label>
+        <select id="mp-approval" class="modal-input">
+          <option value="never">自动执行（不询问）</option>
+          <option value="on-request">每次询问</option>
+        </select>
+      </div>
+      <div class="mp-field">
+        <label class="modal-label">沙箱</label>
+        <select id="mp-sandbox" class="modal-input">
+          <option value="read-only">只读</option>
+          <option value="workspace-write" selected>工作区可写</option>
+          <option value="danger-full-access">完全访问</option>
+        </select>
+      </div>
+      <div class="mp-field">
+        <label class="modal-label">推理强度（reasoning.effort）</label>
+        <select id="mp-effort" class="modal-input">
+          <option value="">不设置（模型默认）</option>
+          <option value="none">none — 关闭思考</option>
+          <option value="low">low — 快速，轻量规划/工具调用</option>
+          <option value="medium" selected>medium — 质量/延迟/成本均衡</option>
+          <option value="high">high — 深度推理，高价值任务</option>
+        </select>
+      </div>
+      <div class="mp-field">
+        <label class="modal-label">推理摘要（reasoning.summary，可选）</label>
+        <select id="mp-summary" class="modal-input">
+          <option value="">不设置</option>
+          <option value="auto">auto</option>
+          <option value="concise">concise — 简明</option>
+          <option value="detailed">detailed — 详细</option>
+        </select>
+      </div>
+      <div class="mp-field mp-span">
+        <label class="modal-label">推理参数 JSON（可选，合并进每个请求体）</label>
+        <textarea id="mp-extra" class="modal-input" rows="2" placeholder='例如 {"reasoning": {"enabled": true}} 或 {"reasoning_effort": "high"}'></textarea>
+      </div>
+      <div class="mp-field mp-span">
+        <label class="modal-label">系统提示词（可选，留空用默认）</label>
+        <textarea id="mp-instructions" class="modal-input" rows="3" placeholder="覆盖内置系统提示词"></textarea>
+      </div>
+      <label class="modal-check"><input id="mp-websearch" type="checkbox" /> 启用 web_search 工具</label>
+      <div class="mp-field">
+        <label class="modal-label">上下文窗口 token（可选，留空用默认）</label>
+        <input id="mp-ctxwin" class="modal-input" type="number" min="0" placeholder="例如 128000" />
+      </div>
+      <p class="mp-hint mp-span">密钥仅保存在本机 ~/.ACTX/providers.json（权限 0600），不会上传。</p>
+    </div>
+    <div class="modal-foot">
+      <button id="mp-cancel" class="modal-btn">取消</button>
+      <button id="mp-save" class="modal-btn primary">保存并使用</button>
+    </div>
+  </div>
+</div>
+<div id="ws-menu" class="ws-menu hidden">
+  <button data-act="pin">置顶</button>
+  <button data-act="copyid">复制 ID</button>
+  <button data-act="delete" class="danger">删除</button>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

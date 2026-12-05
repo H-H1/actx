@@ -44,16 +44,17 @@ import (
 // 提交都追加到同一文件，各自带携带提交 ID 的 Turn 横幅，整段对话
 // 读起来就是一条按时间排列的追踪记录：
 //
-//	.actx/logs/4f2a1c9e....log
+//	~/.ACTX/logs/4f2a1c9e....log
 //	[10:23:45.123] ===== Turn xxx | submission 35682... | model=... =====
 //	...
 //	[10:31:02.010] ===== Turn yyy | submission 35689... | model=... =====
 //	...
 //
-// The file lives under .actx/logs/<threadID>.log (the nearest .actx
-// 文件位于 .actx/logs/<threadID>.log（从当前目录向上查找最近的 .actx
-// directory found walking up from cwd) and is never committed to git.
-// 目录），且不会提交到 git。
+// The file lives under ~/.ACTX/logs/<threadID>.log (the ACTX home
+// directory, overridable via ACTX_HOME) so it survives restarts and is
+// shared by the desktop app and the CLI.
+// 文件位于 ~/.ACTX/logs/<threadID>.log（ACTX 主目录，可用 ACTX_HOME
+// 覆盖），重启后仍在，桌面端与 CLI 共享。
 // All methods are nil-safe: a nil *TurnLogger (e.g. when the log file
 // 所有方法均为 nil 安全：当日志文件无法创建时 *TurnLogger 为 nil，
 // cannot be created) silently drops the writes.
@@ -82,14 +83,18 @@ type TurnLogger struct {
 }
 
 // NewTurnLogger opens (or appends to) the per-thread plain-text log file
-// named after the given thread ID. All submissions of the thread share
-// this one file. Returns nil if the file cannot be opened; all methods
-// handle nil safely.
-// NewTurnLogger 打开（或追加）以给定线程 ID 命名的按线程划分的纯文本
-// 日志文件。线程内的所有提交共享这一个文件。如果文件无法打开则返回
-// nil；所有方法均安全处理 nil。
-func NewTurnLogger(id protocol.ThreadId) *TurnLogger {
-	dir := turnLogsDir()
+// named after the given thread ID, under <actxHome>/logs. All submissions
+// of the thread share this one file, and because the path keys off the
+// thread id alone (not the process lifetime), restarting the app and
+// re-opening the conversation with the same id appends to the same file.
+// Returns nil if the file cannot be opened; all methods handle nil safely.
+// NewTurnLogger 打开（或追加）以给定线程 ID 命名、位于 <actxHome>/logs
+// 下的按线程划分纯文本日志文件。线程内的所有提交共享这一个文件；路径只
+// 由线程 id 决定（与进程生命周期无关），因此重启应用后用同一 id 重新打开
+// 会话时会续写同一个文件。如果文件无法打开则返回 nil；所有方法均安全
+// 处理 nil。
+func NewTurnLogger(id protocol.ThreadId, actxHome string) *TurnLogger {
+	dir := turnLogsDir(actxHome)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil
 	}
@@ -105,25 +110,22 @@ func NewTurnLogger(id protocol.ThreadId) *TurnLogger {
 // locate the per-thread log files.
 // TurnLogsDirForTest 供测试获取解析后的轮次日志目录，用于定位按线程的
 // 日志文件。
-func TurnLogsDirForTest() string { return turnLogsDir() }
+func TurnLogsDirForTest() string { return turnLogsDir("") }
 
-// turnLogsDir finds the nearest .actx directory walking up from cwd and
-// turnLogsDir 从当前目录向上查找最近的 .actx 目录，
-// returns its logs subdirectory; falls back to ./.actx/logs.
-// 返回其 logs 子目录；找不到则回退到 ./.actx/logs。
-func turnLogsDir() string {
-	if cwd, err := os.Getwd(); err == nil {
-		for dir := cwd; ; dir = filepath.Dir(dir) {
-			candidate := filepath.Join(dir, ".actx")
-			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
-				return filepath.Join(candidate, "logs")
-			}
-			if parent := filepath.Dir(dir); parent == dir {
-				break
-			}
-		}
+// turnLogsDir resolves the per-thread log directory under the ACTX home
+// directory (<home>/logs, e.g. ~/.ACTX/logs). An empty actxHome falls back
+// to config.ACTXHomeDir (ACTX_HOME env or ~/.ACTX). Keeping the logs in the
+// user's home — instead of a per-project .actx dir — means the packaged
+// desktop app and any CLI share one viewable location keyed by thread id.
+// turnLogsDir 解析 ACTX 主目录下的按线程日志目录（<home>/logs，如
+// ~/.ACTX/logs）。actxHome 为空时回退到 config.ACTXHomeDir（ACTX_HOME
+// 环境变量或 ~/.ACTX）。把日志放在用户主目录而非各项目的 .actx 目录，
+// 使打包后的桌面端与 CLI 共享同一个以线程 id 为键的可读日志位置。
+func turnLogsDir(actxHome string) string {
+	if actxHome == "" {
+		actxHome = config.ACTXHomeDir()
 	}
-	return filepath.Join(".actx", "logs")
+	return filepath.Join(actxHome, "logs")
 }
 
 // Close flushes and closes the log file. Safe to call on nil or twice.
@@ -223,13 +225,13 @@ func (l *TurnLogger) LogTurnStart(turnID protocol.TurnId, subID protocol.Submiss
 // input at submission, model output and tool results as they stream in),
 // so re-logging the input here would duplicate every entry in every
 // request section. The instructions are likewise constant per thread and
-// logged only when their content changes (e.g. after a tools-mode switch).
+// logged only when their content changes.
 // LogRequest 以头行记录一次模型请求，并在首次出现时记录 instructions
 // （系统提示词）：条目数显示上下文在工具调用循环中如何增长。因为模型
 // API 无状态，每次请求都会重发完整对话历史；条目本身在其追加进上下文
 // 时记录且仅记录一次（用户输入在提交时、模型输出与工具结果在流式到达
 // 时），此处再记输入会让每个请求章节全部重复。instructions 在线程内
-// 同样恒定，仅在内容变化时（如工具模式切换后）才重新记录。
+// 同样恒定，仅在内容变化时才重新记录。
 func (l *TurnLogger) LogRequest(p model.Prompt) {
 	if l == nil {
 		return

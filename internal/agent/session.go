@@ -12,6 +12,7 @@ import (
 	"github.com/H-H1/actx/internal/config"
 	"github.com/H-H1/actx/internal/model"
 	"github.com/H-H1/actx/internal/protocol"
+	"github.com/H-H1/actx/internal/rollout"
 	"github.com/H-H1/actx/internal/skills"
 	"github.com/H-H1/actx/internal/tools"
 )
@@ -40,13 +41,11 @@ type Session struct {
 	// threadID 标识对话线程；跨多个轮次存活，
 	// 支持回滚以及 App Server 的 thread/start。
 	threadID protocol.ThreadId
-	// config is the runtime configuration snapshot: model name, tools
-	// mode, approval policy, sandbox policy, instructions, cwd, and
-	// writable roots. runTurn reads it to build prompts; the fallback
-	// logic may rewrite ToolsMode in place.
-	// config 是运行时配置快照：模型名、工具模式、审批策略、沙箱策略、
-	// 系统提示词、工作目录与可写根目录。runTurn 读取它构建提示词；
-	// 降级逻辑可能会原地改写 ToolsMode。
+	// config is the runtime configuration snapshot: model name, approval
+	// policy, sandbox policy, instructions, cwd, and writable roots.
+	// runTurn reads it to build prompts.
+	// config 是运行时配置快照：模型名、审批策略、沙箱策略、
+	// 系统提示词、工作目录与可写根目录。runTurn 读取它构建提示词。
 	config *config.Config
 	// client is the model API client; runTurn calls client.Stream to
 	// issue SSE streaming requests.
@@ -64,8 +63,8 @@ type Session struct {
 	// 对应的执行器。
 	router *tools.ToolRouter
 	// logger is the structured logger for session-level diagnostics
-	// (tool execution, fallback switches, errors).
-	// logger 是会话级诊断（工具执行、降级切换、错误）
+	// (tool execution, errors).
+	// logger 是会话级诊断（工具执行、错误）
 	// 使用的结构化日志器。
 	logger *slog.Logger
 	// ctx is the session lifetime context. When cancelled it releases
@@ -121,13 +120,6 @@ type Session struct {
 	// 而不真正运行工具。
 	planMode bool
 
-	// toolsModeSwitched marks whether an automatic api->prompt tools
-	// mode fallback has already happened, ensuring it occurs at most
-	// once per session instead of retrying API mode every request.
-	// toolsModeSwitched 标记是否已自动从 api 模式降级到 prompt 模式，
-	// 保证单会话最多降级一次，避免每次请求都重试 API 模式。
-	toolsModeSwitched bool
-
 	// turnLog writes model input/output to a per-thread local file
 	// (.actx/logs/<threadID>.log): one file per conversation (window/
 	// task); every submission of the thread appends to it with its own
@@ -138,6 +130,17 @@ type Session struct {
 	// nil-safe: a nil logger (file creation failed) drops all writes.
 	// nil 安全：日志器为 nil（文件创建失败）时所有写入被丢弃。
 	turnLog *TurnLogger
+
+	// rollout persists every appended context item to
+	// <ACTXHome>/rollouts/<threadID>.json so the conversation can
+	// be rebuilt after the process exits. Items reach it via the
+	// ContextManager's onAppend hook; a nil recorder (home dir unresolved
+	// or disk error) simply disables persistence.
+	// rollout 把每个追加进上下文的条目持久化到
+	// <ACTXHome>/rollouts/<threadID>.json，使进程退出后对话可以
+	// 重建。条目经 ContextManager 的 onAppend 钩子到达；记录器为 nil
+	// （主目录解析失败或磁盘错误）时仅关闭持久化。
+	rollout *rollout.Recorder
 }
 
 // SetPlanMode enables or disables plan mode for this session.
@@ -278,17 +281,9 @@ func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, sub
 			input = append([]protocol.ResponseItem{dev}, input...)
 		}
 
-		var apiTools []model.ToolSpec
-		if s.config.ToolsMode == "prompt" {
-			// 提示词模式：不发送 tools 参数，改为注入工具描述到系统提示词。
-			instructions += BuildToolPrompt(specs)
-		} else {
-			apiTools = specs
-		}
-
 		prompt := model.Prompt{
 			Input:        input,
-			Tools:        apiTools,
+			Tools:        specs,
 			Instructions: instructions,
 			Model:        s.config.Model,
 		}
@@ -301,18 +296,8 @@ func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, sub
 		// 从模型流式获取响应。
 		eventCh, err := s.client.Stream(turnCtx, prompt)
 		if err != nil {
-			// 自动降级：如果 api 模式遇到 tools/function 相关的 400 错误，
-			// 切换到 prompt 模式并重试。
-			if s.config.ToolsMode == "api" && !s.toolsModeSwitched && shouldFallbackToPrompt(err) {
-				s.toolsModeSwitched = true
-				s.config.ToolsMode = "prompt"
-				s.logger.Info("auto-switching to prompt tools mode", "reason", err)
-				s.sendEvent(protocol.EventMsg{
-					Type:    protocol.EvUserMessage,
-					Message: "[系统] 模型不支持函数调用，已自动切换到提示词工具模式",
-				})
-				continue
-			}
+			// Surface the failure directly to the user and the thread log.
+			// 将失败直接暴露给用户与线程日志。
 			s.sendEvent(protocol.StreamErrorEvent(turnID, fmt.Sprintf("model request failed: %v", err)))
 			// Keep the failure visible in the thread log too: without this
 			// the log ends at "Request #N" with no clue what went wrong.
@@ -417,40 +402,6 @@ func (s *Session) processStream(ctx context.Context, turnID protocol.TurnId, eve
 					text = pendingMessage.String()
 				}
 				if text != "" {
-					// 提示词模式：从助手消息文本中解析工具调用。
-					if s.config.ToolsMode == "prompt" {
-						calls, cleanText := ParseToolCallsFromText(text)
-						if len(calls) > 0 {
-							if cleanText != "" {
-								s.context.Append(protocol.NewAssistantMessage(cleanText))
-								s.sendEvent(protocol.AgentMessageEvent(turnID, cleanText))
-								s.turnLog.LogItem(protocol.NewAssistantMessage(cleanText))
-							}
-							for _, call := range calls {
-								callID := protocol.NewCallId()
-								callItem := call.ToResponseItem(callID)
-								needsFollowUp = true
-								s.context.Append(callItem)
-
-								s.logger.Info("prompt-mode tool call", "tool", call.Name, "call_id", callID)
-
-								output, err := s.executeToolCall(ctx, turnID, callItem)
-								if err != nil {
-									s.logger.Error("tool execution failed", "tool", call.Name, "error", err)
-									errOutput := tools.JSONToolOutput{
-										Data: map[string]string{"error": err.Error()},
-										Exit: 1,
-									}
-									s.context.Append(errOutput.ToResponseItem(callID))
-								} else {
-									s.context.Append(output.ToResponseItem(callID))
-								}
-							}
-							pendingMessage.Reset()
-							continue
-						}
-					}
-
 					s.context.Append(protocol.NewAssistantMessage(text))
 					s.sendEvent(protocol.AgentMessageEvent(turnID, text))
 					s.turnLog.LogItem(protocol.NewAssistantMessage(text))
@@ -507,42 +458,6 @@ func (s *Session) processStream(ctx context.Context, turnID protocol.TurnId, eve
 	// 将其作为代理消息发出。
 	if pendingMessage.Len() > 0 {
 		text := pendingMessage.String()
-
-		// 提示词模式：从文本中解析工具调用。
-		if s.config.ToolsMode == "prompt" {
-			calls, cleanText := ParseToolCallsFromText(text)
-			if len(calls) > 0 {
-				// 保存去除工具块的纯文本（如有）。
-				if cleanText != "" {
-					s.context.Append(protocol.NewAssistantMessage(cleanText))
-					s.sendEvent(protocol.AgentMessageEvent(turnID, cleanText))
-					s.turnLog.LogItem(protocol.NewAssistantMessage(cleanText))
-				}
-				// 执行每个解析出的工具调用。
-				for _, call := range calls {
-					callID := protocol.NewCallId()
-					item := call.ToResponseItem(callID)
-					needsFollowUp = true
-					s.context.Append(item)
-
-					s.logger.Info("prompt-mode tool call", "tool", call.Name, "call_id", callID)
-
-					output, err := s.executeToolCall(ctx, turnID, item)
-					if err != nil {
-						s.logger.Error("tool execution failed", "tool", call.Name, "error", err)
-						errOutput := tools.JSONToolOutput{
-							Data: map[string]string{"error": err.Error()},
-							Exit: 1,
-						}
-						s.context.Append(errOutput.ToResponseItem(callID))
-					} else {
-						s.context.Append(output.ToResponseItem(callID))
-					}
-				}
-				return needsFollowUp, nil
-			}
-		}
-
 		s.context.Append(protocol.NewAssistantMessage(text))
 		s.sendEvent(protocol.AgentMessageEvent(turnID, text))
 		s.turnLog.LogItem(protocol.NewAssistantMessage(text))

@@ -88,7 +88,6 @@ type CreateSessionRequest struct {
 	Cwd            string `json:"cwd,omitempty"`
 	ApprovalPolicy string `json:"approval_policy,omitempty"`
 	SandboxPolicy  string `json:"sandbox_policy,omitempty"`
-	ToolsMode      string `json:"tools_mode,omitempty"`
 }
 
 // SessionInfo 是会话的对外描述。
@@ -99,7 +98,6 @@ type SessionInfo struct {
 	Provider       string    `json:"provider"`
 	ApprovalPolicy string    `json:"approval_policy"`
 	SandboxPolicy  string    `json:"sandbox_policy"`
-	ToolsMode      string    `json:"tools_mode"`
 	Cwd            string    `json:"cwd"`
 	CreatedAt      time.Time `json:"created_at"`
 	Closed         bool      `json:"closed"`
@@ -159,7 +157,6 @@ func (s *Server) sessionInfo(sess *session) SessionInfo {
 		Provider:       sess.cfg.ModelProvider,
 		ApprovalPolicy: sess.cfg.ApprovalPolicy.String(),
 		SandboxPolicy:  sess.cfg.SandboxPolicy.String(),
-		ToolsMode:      sess.cfg.ToolsMode,
 		Cwd:            sess.cfg.Cwd,
 		CreatedAt:      sess.createdAt,
 		Closed:         sess.isClosed(),
@@ -283,17 +280,6 @@ func (s *Server) deriveConfig(req *CreateSessionRequest) *config.Config {
 		s.logger.Warn("blank sandbox_policy override ignored, falling back to default",
 			"fallback", cfg.SandboxPolicy.String())
 	}
-	if v := strings.TrimSpace(req.ToolsMode); v != "" {
-		if v != "api" && v != "prompt" {
-			s.logger.Warn("invalid tools_mode, falling back to default",
-				"value", v, "fallback", cfg.ToolsMode)
-		} else {
-			cfg.ToolsMode = v
-		}
-	} else if req.ToolsMode != "" {
-		s.logger.Warn("blank tools_mode override ignored, falling back to default",
-			"fallback", cfg.ToolsMode)
-	}
 
 	// 最终兜底：基础配置本身缺值时回落文档化默认值。
 	if cfg.Model == "" {
@@ -305,10 +291,6 @@ func (s *Server) deriveConfig(req *CreateSessionRequest) *config.Config {
 			s.logger.Warn("empty cwd, falling back to working directory", "fallback", wd)
 			cfg.Cwd = wd
 		}
-	}
-	if cfg.ToolsMode == "" {
-		s.logger.Warn("empty tools_mode, falling back to api", "fallback", "api")
-		cfg.ToolsMode = "api"
 	}
 	return &cfg
 }

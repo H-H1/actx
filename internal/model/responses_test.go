@@ -204,7 +204,6 @@ func TestResponsesStreamE2E(t *testing.T) {
 	defer srv.Close()
 
 	client := NewModelClient("test-key", "deepseek-v4-flash", srv.URL)
-	client.SetAPIStyle(APIStyleResponses)
 
 	events, err := client.Stream(context.Background(), Prompt{
 		Input:        []protocol.ResponseItem{protocol.NewUserMessage("hi")},
@@ -258,19 +257,5 @@ func TestResponsesStreamE2E(t *testing.T) {
 	}
 	if !sawUsage {
 		t.Errorf("usage event missing or wrong")
-	}
-}
-
-// TestSetAPIStyleFallback verifies unknown styles fall back to chat.
-// TestSetAPIStyleFallback 验证未知风格回退到 chat。
-func TestSetAPIStyleFallback(t *testing.T) {
-	c := NewModelClient("k", "m", "")
-	c.SetAPIStyle("nonsense")
-	if c.apiStyle != APIStyleChat {
-		t.Errorf("apiStyle = %q, want chat fallback", c.apiStyle)
-	}
-	c.SetAPIStyle(APIStyleResponses)
-	if c.apiStyle != APIStyleResponses {
-		t.Errorf("apiStyle = %q, want responses", c.apiStyle)
 	}
 }

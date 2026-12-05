@@ -168,15 +168,41 @@ select, textarea { font-family: inherit; color: var(--text); }
   display: flex; align-items: center; justify-content: center; padding: 0;
 }
 .side-add:hover { background: var(--panel-2); color: var(--accent); }
-#workspace-list { list-style: none; }
-#workspace-list li {
-  padding: 5px 7px; border-radius: 6px; color: var(--muted); font-size: 12px; cursor: pointer;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  display: flex; align-items: center; gap: 4px;
+/* 工作区与最近：卡片式列表容器 + 条目样式（整体换新） */
+#workspace-list, #recent-list {
+  list-style: none; max-height: 300px; overflow-y: auto; scrollbar-width: thin;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 5px; background: transparent;
+  border: 1px solid var(--border); border-radius: 10px;
 }
-#workspace-list li:hover { background: var(--panel-2); color: var(--text); }
-#workspace-list li.active { background: var(--panel-2); color: var(--text); }
-#workspace-list .ws-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#workspace-list li, #recent-list li {
+  padding: 8px 10px; border-radius: 7px; color: var(--muted); font-size: 13px; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: flex; align-items: center; gap: 6px;
+  border: 1px solid transparent; transition: background .12s, color .12s, border-color .12s;
+}
+#workspace-list li:hover, #recent-list li:hover {
+  background: var(--panel-2); color: var(--text); border-color: var(--border);
+}
+#workspace-list li.active, #recent-list li.active {
+  background: var(--panel-2); color: var(--text);
+  border-color: var(--border); box-shadow: inset 3px 0 0 var(--accent);
+}
+/* 空列表不显示容器边框 */
+#recent-list:empty { display: none; }
+#workspace-list .ws-item-name, #recent-list .ws-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 最近列表：工作区会话的来源标签 */
+#recent-list .recent-ws { flex: none; font-size: 10px; color: var(--accent); opacity: .85; }
+/* 最近列表：置顶条目标记 */
+#recent-list .recent-pin { flex: none; font-size: 10px; color: var(--muted); opacity: .9; }
+#recent-list li:hover .ws-dots { display: inline-flex; }
+/* 细滚动条：列表滚动区域用窄条，避免默认滚动条过于笨重 */
+#workspace-list::-webkit-scrollbar, #recent-list::-webkit-scrollbar { width: 5px; }
+#workspace-list::-webkit-scrollbar-track, #recent-list::-webkit-scrollbar-track { background: transparent; }
+#workspace-list::-webkit-scrollbar-thumb, #recent-list::-webkit-scrollbar-thumb {
+  background: var(--border); border-radius: 3px;
+}
+#workspace-list::-webkit-scrollbar-thumb:hover, #recent-list::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
 /* 条目右侧的三点按钮：默认隐藏，悬停条目时出现（工作区 + 最近任务共用） */
 .ws-dots {
   flex: none; width: 18px; height: 18px; border-radius: 5px; border: none; background: transparent;
@@ -273,6 +299,16 @@ select, textarea { font-family: inherit; color: var(--text); }
 .mp-provider .mp-flag { margin-left: auto; font-size: 10px; color: var(--muted); flex: none; }
 .mp-provider .mp-flag.key { color: var(--green); }
 .mp-hint { font-size: 11px; color: var(--muted); margin: 8px 0 0; opacity: .8; }
+/* 模型管理弹窗横版布局：字段两列排布，宽输入框跨两列 */
+#mp-modal .modal { width: 780px; max-height: calc(100vh - 64px); overflow-y: auto; }
+#mp-form {
+  display: grid; grid-template-columns: 1fr 1fr; column-gap: 20px; align-items: start;
+}
+#mp-form .mp-field .modal-label { margin: 8px 0 4px; }
+#mp-form .mp-span { grid-column: 1 / -1; }
+#mp-form .modal-check { margin: 18px 0 0; align-self: end; }
+.modal-check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); margin: 8px 0; cursor: pointer; }
+.modal-check input { accent-color: var(--accent); }
 @keyframes pulse { 50% { opacity: .35; } }
 
 .feature-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }

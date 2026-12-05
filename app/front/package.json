@@ -5,13 +5,42 @@
   "main": "main.js",
   "scripts": {
     "prestart": "node build-backend.js",
-    "start": "electron ."
+    "start": "electron .",
+    "dist:dir": "electron-builder --dir",
+    "dist": "electron-builder"
   },
   "devDependencies": {
-    "electron": "^33.0.0"
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8"
   },
   "pnpm": {
     "onlyBuiltDependencies": ["electron"]
+  },
+  "build": {
+    "appId": "com.h-h1.actx",
+    "productName": "ACTX",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*"
+    ],
+    "win": {
+      "extraResources": [
+        { "from": "../../actx.exe", "to": "actx.exe" }
+      ]
+    },
+    "linux": {
+      "extraResources": [
+        { "from": "../../actx-linux", "to": "actx" }
+      ]
+    },
+    "mac": {
+      "extraResources": [
+        { "from": "../../actx-darwin", "to": "actx" }
+      ]
+    }
   }
 }
-

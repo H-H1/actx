@@ -43,7 +43,6 @@ It can execute commands, modify files, and help with software development tasks.
 	rootCmd.PersistentFlags().StringArrayP("override", "o", nil, "Config overrides (key=value)")
 	rootCmd.PersistentFlags().String("approval-policy", "", "Approval policy: never, on-failure, on-request, on-untrusted")
 	rootCmd.PersistentFlags().String("sandbox", "", "Sandbox policy: none, read-only, workspace-write, danger-full-access")
-	rootCmd.PersistentFlags().String("tools-mode", "", "Tool calling mode: api (default) or prompt (for models without function calling)")
 
 	// Local flags for interactive mode only.
 	// 本地标志，仅用于交互模式。
@@ -224,10 +223,6 @@ func loadConfigFromFlags(cmd *cobra.Command) (*config.Config, error) {
 	if cmd.Flags().Changed("sandbox") {
 		sandbox, _ := cmd.Flags().GetString("sandbox")
 		overrides["sandbox_policy"] = sandbox
-	}
-	if cmd.Flags().Changed("tools-mode") {
-		toolsMode, _ := cmd.Flags().GetString("tools-mode")
-		overrides["tools_mode"] = toolsMode
 	}
 
 	// Add -o overrides.

@@ -153,6 +153,7 @@ function renderMarkdown(container, text) {
 
 const state = {
   ready: false,          // initialize handshake done
+  staleThreads: false,   // app-server restarted: saved threads are gone
   repoRoot: null,       // actx.exe working dir; fallback cwd for workspaces without a path
   workspace: null,      // active cwd passed to newConversation
   workspaceName: null,  // active workspace name ('' = default repo root)
@@ -561,6 +562,8 @@ async function createConversation() {
     const entry = list.find((w) => w.name === state.workspaceName);
     if (entry) { entry.conversationId = res.conversationId; saveWorkspaces(list); }
   }
+  touchRecent(res.conversationId, state.workspaceName, ws ? null : '新的任务');
+  renderRecentList();
   return res;
 }
 
@@ -598,6 +601,14 @@ async function handleSend() {
   input.value = '';
   autoResize();
   hideErrorBar();
+  // 最近列表：默认任务用首条消息命名，并把当前会话置顶。
+  const rec = loadRecents().find((r) => r.id === state.conversationId);
+  if (rec && !rec.wsName && !rec.name) {
+    touchRecent(state.conversationId, null, text.length > 24 ? text.slice(0, 24) + '…' : text);
+  } else {
+    touchRecent(state.conversationId);
+  }
+  renderRecentList();
   try {
     await sendTurn(text);
   } catch (err) {
@@ -606,12 +617,16 @@ async function handleSend() {
 }
 
 // Send one user turn; if the thread died with the previous app-server
-// process (thread not found), transparently open a fresh conversation and
-// retry once. Threads live in the app-server's memory only — after a
-// restart the persisted conversationId points at nothing.
+// process (thread not found), first try to resume it from the on-disk
+// rollout under the SAME id — the per-thread log (~/.ACTX/logs/<id>.log)
+// keeps appending, so the whole conversation stays in one traceable file.
+// Only when no rollout exists (thread never got a turn, or was deleted)
+// fall back to opening a fresh conversation and migrating the archive.
 // 发送一条用户消息；若线程已随上次 app-server 进程消失（thread not
-// found），自动重开会话并重发一次。线程只存在于 app-server 内存中，
-// 重启后持久化的 conversationId 指向的线程已不存在。
+// found），先尝试用相同 id 从磁盘 rollout 恢复——按线程的日志
+// （~/.ACTX/logs/<id>.log）继续追加，整段对话保持在同一个可追溯文件里。
+// 仅当没有 rollout（该会话从未跑过轮次，或已被删除）时才回退到重开
+// 会话并迁移消息存档。
 async function sendTurn(text) {
   const payload = { items: [{ type: 'text', text }] };
   try {
@@ -620,9 +635,33 @@ async function sendTurn(text) {
   } catch (err) {
     if (!/thread not found/i.test(err.message)) throw err;
   }
-  addSystemNote('原会话已失效（app-server 已重启），已自动开启新会话');
+  // 线程失效：先按保存的 id 从磁盘恢复（同 id 续写日志）。
+  const oldId = state.conversationId;
+  try {
+    await actx.rpc.request('thread/resume', { threadId: oldId, legacy: true });
+    await actx.rpc.request('sendUserTurn', { conversationId: oldId, ...payload });
+    if (!state.staleThreads) addSystemNote('已从本地存档恢复会话');
+    return;
+  } catch (e) {
+    // 没有可恢复的存档：走静默重建回退。
+  }
+  // 静默重建。把旧会话的消息存档迁移到新 id 下，历史不丢。
+  // 启动时已检测到重启（staleThreads）则完全不打扰；会话中途崩溃才提示。
   state.conversationId = null;
   await createConversation();
+  if (oldId && oldId !== state.conversationId) {
+    const store = loadMsgStore();
+    if (store[oldId]) {
+      store[state.conversationId] = store[oldId];
+      localStorage.setItem(MSG_KEY, JSON.stringify(store));
+    }
+    // 最近条目同步迁移到新 id。
+    updateRecentId(oldId, state.conversationId);
+    renderRecentList();
+  }
+  if (!state.staleThreads) {
+    addSystemNote('原会话已失效（app-server 已重启），已自动开启新会话');
+  }
   await actx.rpc.request('sendUserTurn', { conversationId: state.conversationId, ...payload });
 }
 
@@ -749,6 +788,9 @@ function selectProvider(p) {
   $('mp-extra').value = p.extraParams ? JSON.stringify(p.extraParams) : '';
   $('mp-effort').value = p.reasoningEffort || '';
   $('mp-summary').value = p.reasoningSummary || '';
+  $('mp-instructions').value = p.baseInstructions || '';
+  $('mp-websearch').checked = !!p.toolsWebSearch;
+  $('mp-ctxwin').value = p.modelContextWindow || '';
   if (p.console) $('mp-key').placeholder = '粘贴 API Key（' + p.console + ' 获取）';
 }
 
@@ -775,9 +817,14 @@ async function saveModelProvider() {
     sandboxPolicy: $('mp-sandbox').value,
     reasoningEffort: $('mp-effort').value,
     reasoningSummary: $('mp-summary').value,
+    toolsWebSearch: $('mp-websearch').checked,
     activate: true,
   };
   if (extra) params.extraParams = extra;
+  const instructions = $('mp-instructions').value.trim();
+  if (instructions) params.baseInstructions = instructions;
+  const ctxWin = parseInt($('mp-ctxwin').value, 10);
+  if (ctxWin > 0) params.modelContextWindow = ctxWin;
   try {
     const res = await actx.rpc.request('modelProvider/save', params);
     $('mp-modal').classList.add('hidden');
@@ -876,6 +923,23 @@ function bindSidebar() {
     if (!item) return;
     switchWorkspace(item.dataset.name || '');
   });
+  $('recent-list').addEventListener('click', (e) => {
+    const dots = e.target.closest('.ws-dots');
+    if (dots) {
+      openRecentMenu(dots.closest('li'));
+      return;
+    }
+    const item = e.target.closest('li');
+    if (item) switchToRecent(item.dataset.id);
+  });
+  // 最近栏的 +：新建任务，不指定文件夹（使用仓库根目录）。
+  $('recent-add').addEventListener('click', () => {
+    if (state.busy) { toast('请先停止当前任务'); return; }
+    state.workspace = state.repoRoot;
+    state.workspaceName = null;
+    renderWorkspaceList('');
+    startNewTask();
+  });
   bindWsMenu();
   $('ws-add').addEventListener('click', openWsModal);
   $('ws-close').addEventListener('click', closeWsModal);
@@ -937,6 +1001,114 @@ function restoreMessages(convId) {
   scrollBottom();
 }
 
+/* ---------------- 最近会话（工作区项目 + 默认新建任务） ----------------
+   localStorage 'actx.recents'：[{id, wsName, name, ts}]，按最近使用排序。
+   wsName 非空表示该会话属于某工作区（点按回到该工作区）；为空表示
+   未选工作区的新建任务（点按直接恢复该会话上下文）。 */
+
+const RECENT_KEY = 'actx.recents';
+const RECENT_MAX = 30;
+
+function loadRecents() {
+  try { return JSON.parse(localStorage.getItem(RECENT_KEY)) || []; } catch (e) { return []; }
+}
+
+function saveRecents(list) {
+  localStorage.setItem(RECENT_KEY, JSON.stringify(list));
+}
+
+// 记录/刷新一个最近会话：按 id 去重置顶；wsName/name/pinned 未传时保留
+// 旧值。排序规则：置顶条目永远在前，其余按最近使用时间倒序。
+function touchRecent(convId, wsName, name, pinned) {
+  if (!convId) return;
+  const list = loadRecents();
+  const prev = list.find((r) => r.id === convId);
+  const rest = list.filter((r) => r.id !== convId);
+  rest.unshift({
+    id: convId,
+    wsName: wsName !== undefined ? (wsName || null) : (prev ? prev.wsName : null),
+    name: name || (prev ? prev.name : ''),
+    pinned: pinned !== undefined ? !!pinned : !!(prev && prev.pinned),
+    ts: Date.now(),
+  });
+  rest.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.ts - a.ts);
+  saveRecents(rest.slice(0, RECENT_MAX));
+}
+
+// 会话失效重建后，把最近条目迁移到新 id。
+function updateRecentId(oldId, newId) {
+  if (!oldId || !newId || oldId === newId) return;
+  const entry = loadRecents().find((r) => r.id === oldId);
+  if (!entry) return;
+  saveRecents(loadRecents().filter((r) => r.id !== oldId && r.id !== newId));
+  touchRecent(newId, entry.wsName, entry.name, entry.pinned);
+}
+
+// 置顶/取消置顶一个最近条目。
+function pinRecent(id) {
+  const list = loadRecents();
+  const entry = list.find((r) => r.id === id);
+  if (!entry) { closeWsMenu(); return; }
+  entry.pinned = !entry.pinned;
+  list.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.ts - a.ts);
+  saveRecents(list);
+  renderRecentList();
+  closeWsMenu();
+}
+
+function renderRecentList() {
+  const ul = $('recent-list');
+  ul.innerHTML = '';
+  loadRecents().forEach((r) => {
+    const li = document.createElement('li');
+    li.dataset.id = r.id;
+    if (r.id === state.conversationId) li.classList.add('active');
+    li.title = (r.wsName ? '工作区：' + r.wsName + '\n' : '') + r.id;
+    const span = document.createElement('span');
+    span.className = 'ws-item-name';
+    span.textContent = r.name || r.wsName || '新的任务';
+    li.appendChild(span);
+    if (r.pinned) {
+      const pin = document.createElement('span');
+      pin.className = 'recent-pin';
+      pin.textContent = '置顶';
+      li.appendChild(pin);
+    }
+    if (r.wsName) {
+      const tag = document.createElement('span');
+      tag.className = 'recent-ws';
+      tag.textContent = '工作区';
+      li.appendChild(tag);
+    }
+    const dots = document.createElement('button');
+    dots.className = 'ws-dots';
+    dots.title = '更多操作';
+    dots.textContent = '⋯';
+    li.appendChild(dots);
+    ul.appendChild(li);
+  });
+}
+
+// 点按最近条目：工作区会话回到对应工作区；默认任务直接恢复其上下文。
+function switchToRecent(id) {
+  if (state.busy) { toast('请先停止当前任务'); return; }
+  const entry = loadRecents().find((r) => r.id === id);
+  if (!entry || id === state.conversationId) return;
+  if (entry.wsName && loadWorkspaces().some((w) => w.name === entry.wsName)) {
+    switchWorkspace(entry.wsName);
+    return;
+  }
+  persistMessages();
+  state.workspace = state.repoRoot;
+  state.workspaceName = null;
+  renderWorkspaceList('');
+  state.conversationId = id;
+  restoreMessages(id);
+  touchRecent(id);
+  renderRecentList();
+  toast('已切换到最近会话');
+}
+
 function renderWorkspaceList(selected) {
   const ul = $('workspace-list');
   ul.innerHTML = '';
@@ -973,6 +1145,10 @@ async function switchWorkspace(name) {
   renderWorkspaceList(name);
   state.conversationId = (ws && ws.conversationId) || null;
   restoreMessages(state.conversationId);
+  if (state.conversationId) {
+    touchRecent(state.conversationId, name || null);
+    renderRecentList();
+  }
   if (name) toast('已切换到 ' + name);
 }
 
@@ -992,10 +1168,11 @@ function closeWsModal() {
 /* ---------------- 列表条目菜单（置顶 / 删除，工作区条目） ---------------- */
 
 // Open the action menu anchored to the item's ⋯ button.
-// 在条目的三点按钮下方打开操作菜单（dataset.name = 工作区名）。
-function openItemMenu(li) {
+// 在条目的三点按钮下方打开操作菜单。
+// openItemMenu 用于工作区条目（dataset.name = 工作区名）；
+// openRecentMenu 用于最近列表条目（dataset.recentId = 会话 id，隐藏「置顶」）。
+function openMenuAt(li) {
   const menu = $('ws-menu');
-  menu.dataset.name = li.dataset.name || '';
   menu.classList.remove('hidden');
   const r = li.getBoundingClientRect();
   menu.style.visibility = 'hidden';
@@ -1009,6 +1186,25 @@ function openItemMenu(li) {
   });
 }
 
+function openItemMenu(li) {
+  const menu = $('ws-menu');
+  menu.dataset.name = li.dataset.name || '';
+  delete menu.dataset.recentId;
+  const pinBtn = menu.querySelector('button[data-act="pin"]');
+  pinBtn.classList.remove('hidden');
+  pinBtn.textContent = '置顶';
+  openMenuAt(li);
+}
+
+function openRecentMenu(li) {
+  const menu = $('ws-menu');
+  menu.dataset.name = '';
+  menu.dataset.recentId = li.dataset.id || '';
+  const entry = loadRecents().find((r) => r.id === li.dataset.id);
+  menu.querySelector('button[data-act="pin"]').textContent = entry && entry.pinned ? '取消置顶' : '置顶';
+  openMenuAt(li);
+}
+
 function closeWsMenu() {
   $('ws-menu').classList.add('hidden');
 }
@@ -1017,8 +1213,16 @@ function bindWsMenu() {
   $('ws-menu').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-act]');
     if (!btn) return;
+    const recentId = $('ws-menu').dataset.recentId;
+    if (recentId) {
+      if (btn.dataset.act === 'pin') pinRecent(recentId);
+      else if (btn.dataset.act === 'copyid') copyConversationId(recentId);
+      else deleteRecent(recentId);
+      return;
+    }
     const name = $('ws-menu').dataset.name;
     if (btn.dataset.act === 'delete') deleteWorkspace(name);
+    else if (btn.dataset.act === 'copyid') copyWorkspaceId(name);
     else pinWorkspace(name);
   });
   // 点击菜单外或按 Esc 关闭
@@ -1041,6 +1245,51 @@ function pinWorkspace(name) {
   closeWsMenu();
 }
 
+// 复制会话 ID（即 ~/.ACTX/rollouts/<id>.json 与日志的 id）。
+function copyConversationId(id) {
+  closeWsMenu();
+  if (!id) { toast('该会话还没有 ID'); return; }
+  navigator.clipboard.writeText(id).then(
+    () => toast('已复制 ID ' + id),
+    () => toast('复制失败')
+  );
+}
+
+// 复制工作区的会话 ID。
+function copyWorkspaceId(name) {
+  const ws = loadWorkspaces().find((w) => w.name === name);
+  if (!ws || !ws.conversationId) { closeWsMenu(); toast('该项目还没有会话 ID'); return; }
+  copyConversationId(ws.conversationId);
+}
+
+// 删除最近条目：默认任务连同消息存档与后端 rollout/日志一并清理；
+// 工作区会话仅从最近列表移除（工作区本身与存档保留）。
+function deleteRecent(id) {
+  const entry = loadRecents().find((r) => r.id === id);
+  if (!entry) { closeWsMenu(); return; }
+  if (entry.wsName) {
+    saveRecents(loadRecents().filter((r) => r.id !== id));
+    renderRecentList();
+    closeWsMenu();
+    toast('已从最近列表移除');
+    return;
+  }
+  if (!confirm('删除该任务？其消息存档与后端持久化记录也将删除。')) { closeWsMenu(); return; }
+  saveRecents(loadRecents().filter((r) => r.id !== id));
+  const store = loadMsgStore();
+  delete store[id];
+  localStorage.setItem(MSG_KEY, JSON.stringify(store));
+  if (state.conversationId === id) {
+    state.conversationId = null;
+    clearMessages();
+    renderRecentList();
+  }
+  actx.rpc.request('thread/delete', { threadId: id }).catch(() => {});
+  renderRecentList();
+  closeWsMenu();
+  toast('已删除');
+}
+
 // 删除工作区：连带清掉其消息存档；若删除的是当前工作区则切回默认。
 function deleteWorkspace(name) {
   const ws = loadWorkspaces().find((w) => w.name === name);
@@ -1051,6 +1300,12 @@ function deleteWorkspace(name) {
     const store = loadMsgStore();
     delete store[ws.conversationId];
     localStorage.setItem(MSG_KEY, JSON.stringify(store));
+    // 最近列表同步移除该会话条目。
+    saveRecents(loadRecents().filter((r) => r.id !== ws.conversationId && r.wsName !== name));
+    renderRecentList();
+    // 连带清理后端的持久化存档（rollout 与按线程日志），best effort。
+    // Also clean up the backend's persisted rollout and per-thread log.
+    actx.rpc.request('thread/delete', { threadId: ws.conversationId }).catch(() => {});
   }
   closeWsMenu();
   if (state.workspaceName === name) switchWorkspace('');
@@ -1173,14 +1428,22 @@ async function init() {
     const info = await actx.getInfo();
     state.repoRoot = info.repoRoot;
     state.workspace = info.repoRoot;
-    await actx.rpc.request('initialize', {
+    const initRes = await actx.rpc.request('initialize', {
       clientInfo: { name: 'actx_electron', title: 'ACTX Electron', version: '0.1.0' },
     });
     actx.rpc.notify('initialized', {});
     state.ready = true;
+    // 检测 app-server 重启：launchId 与上次不同 → 所有内存线程已失效。
+    // 标记 staleThreads，之后首次发送走静默重建（迁移消息存档，不再
+    // 弹「原会话已失效」提示）。
+    const launchId = (initRes && initRes.launchId) || '';
+    const prevLaunch = localStorage.getItem('actx.launchId');
+    if (launchId && prevLaunch && prevLaunch !== launchId) state.staleThreads = true;
+    if (launchId) localStorage.setItem('actx.launchId', launchId);
     $('server-state').textContent = '已连接 app-server';
     $('server-dot').classList.add('ok');
     renderWorkspaceList(state.workspaceName || '');
+    renderRecentList();
     loadModels();
   } catch (err) {
     showErrorBar('初始化失败：' + err.message);

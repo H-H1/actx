@@ -213,6 +213,11 @@ type InitializeResponse struct {
 	// PlatformOS is the operating system name.
 	// PlatformOS 是操作系统名称。
 	PlatformOS string `json:"platformOs"`
+	// LaunchID is a per-process random id; clients compare it with the
+	// persisted value to detect an app-server restart.
+	// LaunchID 是每进程随机 id；客户端与持久化的值比对以检测
+	// app-server 重启。
+	LaunchID string `json:"launchId,omitempty"`
 }
 
 // --- Thread / Turn / item types (v2) ---
@@ -618,6 +623,13 @@ type ThreadResumeParams struct {
 	// Sandbox is an optional sandbox policy override.
 	// Sandbox 是可选的沙箱策略覆盖。
 	Sandbox string `json:"sandbox,omitempty"`
+	// Legacy requests the v1 (Electron-era) notification set for the
+	// resumed thread: legacy clients created the thread via newConversation
+	// and expect conversationId-keyed v1 events after a restart+resume.
+	// Legacy 为恢复的线程启用 v1（Electron 时代）通知集：旧代客户端经
+	// newConversation 创建线程，重启+恢复后期望以 conversationId 为键的
+	// v1 事件。
+	Legacy bool `json:"legacy,omitempty"`
 }
 
 // ThreadResumeResponse is the response to thread/resume.

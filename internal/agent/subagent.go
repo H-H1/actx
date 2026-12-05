@@ -62,7 +62,6 @@ func SpawnSubAgent(args SubAgentArgs) (*SubAgent, error) {
 	}
 
 	client := model.NewModelClient(args.APIKey, args.Config.Model, args.BaseURL)
-	client.SetAPIStyle(args.Config.APIStyle)
 	client.SetExtraParams(args.Config.ModelExtraParams)
 	client.SetReasoningEffort(args.Config.ModelReasoningEffort)
 	client.SetReasoningSummary(args.Config.ModelReasoningSummary)
@@ -98,11 +97,13 @@ func SpawnSubAgent(args SubAgentArgs) (*SubAgent, error) {
 	}
 	session.context = NewContextManager(args.Config.BaseInstructions)
 	// The sub-agent is its own task: it gets a dedicated thread log file
-	// under the same .actx/logs/ directory, named by its own thread ID,
-	// separate from the parent conversation's file.
-	// 子代理即独立任务：在同一个 .actx/logs/ 目录下拥有以自己的
-	// 线程 ID 命名的专属日志文件，与父对话的文件相互独立。
-	session.turnLog = NewTurnLogger(session.threadID)
+	// under the same ~/.ACTX/logs/ directory, named by its own thread ID,
+	// separate from the parent conversation's file. No rollout recorder:
+	// a sub-agent's transient task history is not resumable.
+	// 子代理即独立任务：在同一个 ~/.ACTX/logs/ 目录下拥有以自己的
+	// 线程 ID 命名的专属日志文件，与父对话的文件相互独立。不建 rollout
+	// 记录器：子代理的临时任务历史不参与恢复。
+	session.turnLog = NewTurnLogger(session.threadID, args.Config.ACTXHome)
 	// Same config snapshot as the parent session.
 	// 与父会话相同的配置快照。
 	setTurnLogConfig(session.turnLog, args.Config, args.BaseURL)

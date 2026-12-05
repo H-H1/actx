@@ -9,7 +9,10 @@ const { StringDecoder } = require('string_decoder');
 
 // Repo root: <repo>/app/front -> up two levels in dev; resourcesPath when packaged.
 const repoRoot = app.isPackaged ? process.resourcesPath : path.join(__dirname, '..', '..');
-const binPath = process.env.ACTX_BIN || path.join(repoRoot, 'actx.exe');
+// Binary name follows the platform: actx.exe on Windows, actx elsewhere.
+// 二进制名跟随平台：Windows 为 actx.exe，其余为 actx。
+const exeName = process.platform === 'win32' ? 'actx.exe' : 'actx';
+const binPath = process.env.ACTX_BIN || path.join(repoRoot, exeName);
 
 let win = null;
 let child = null;
@@ -93,7 +96,7 @@ function notifyDisconnected(code, message) {
 ipcMain.handle('rpc:request', (_event, method, params) => {
   return new Promise((resolve, reject) => {
     if (!writeMessage({ id: nextRequestId, method, params: params || {} })) {
-      reject(new Error('app-server 未运行（请先 go build -o actx.exe . 并重启应用）'));
+      reject(new Error('app-server 未运行（请先 go build -o ' + exeName + ' ./cmd/actx 并重启应用）'));
       return;
     }
     pendingRequests.set(nextRequestId, { resolve, reject });

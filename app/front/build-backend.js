@@ -1,7 +1,7 @@
-// Pre-start hook: build the Go backend binary (`actx.exe app-server`)
+// Pre-start hook: build the Go backend binary (`actx app-server`)
 // before Electron launches. Skips the build when the binary already exists
 // and is newer than any Go source file, so repeated `pnpm start` is fast.
-// 启动钩子：在 Electron 启动前构建 Go 后端二进制（actx.exe app-server）。
+// 启动钩子：在 Electron 启动前构建 Go 后端二进制（actx app-server）。
 // 若二进制已存在且比所有 Go 源文件新，则跳过构建，重复 pnpm start 时秒开。
 "use strict";
 
@@ -10,7 +10,10 @@ const fs = require("fs");
 const path = require("path");
 
 const repoRoot = path.resolve(__dirname, "..", "..");
-const binary = path.join(repoRoot, "actx.exe");
+// Binary name follows the platform: actx.exe on Windows, actx elsewhere.
+// 二进制名跟随平台：Windows 为 actx.exe，其余为 actx。
+const exeName = process.platform === "win32" ? "actx.exe" : "actx";
+const binary = path.join(repoRoot, exeName);
 
 function newestMtime(dir) {
   let newest = 0;
@@ -56,13 +59,13 @@ function isUpToDate() {
 }
 
 if (isUpToDate()) {
-  console.log("[prestart] actx.exe is up to date, skipping build.");
+  console.log(`[prestart] ${exeName} is up to date, skipping build.`);
   process.exit(0);
 }
 
-console.log("[prestart] building actx.exe ...");
+console.log(`[prestart] building ${exeName} ...`);
 try {
-  execFileSync("go", ["build", "-o", "actx.exe", "./cmd/actx"], {
+  execFileSync("go", ["build", "-o", exeName, "./cmd/actx"], {
     cwd: repoRoot,
     stdio: "inherit",
   });

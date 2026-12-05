@@ -9,12 +9,16 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/H-H1/actx/internal/config"
 	"github.com/H-H1/actx/internal/model"
 	"github.com/H-H1/actx/internal/protocol"
+	"github.com/H-H1/actx/internal/rollout"
 	"github.com/H-H1/actx/internal/skills"
 	"github.com/H-H1/actx/internal/tools"
 )
@@ -58,6 +62,23 @@ type ACTXArgs struct {
 	ModelClient *model.ModelClient
 	Registry    *tools.ToolRegistry
 	Logger      *slog.Logger
+	// ThreadID, when set, is used as the session's thread id instead of a
+	// freshly generated one — the appserver passes the client-saved
+	// conversation id here so the per-thread log file
+	// (~/.ACTX/logs/<id>.log) can be located by the id the frontend stores.
+	// ThreadID 非空时作为会话线程 id（不再重新生成）——appserver 传入
+	// 客户端保存的会话 id，使按线程的日志文件（~/.ACTX/logs/<id>.log）
+	// 能用前端保存的 id 定位。
+	ThreadID string
+	// History, when set, seeds the conversation context with previously
+	// persisted items before the onAppend rollout hook is installed, so
+	// restored history is neither re-sent to the recorder nor lost from
+	// the model input. Used by thread/resume to continue a conversation
+	// across app-server restarts.
+	// History 非空时在安装 onAppend rollout 钩子之前，用先前持久化的
+	// 条目预置对话上下文，使恢复的历史既不会重复写入记录器，也不会从
+	// 模型输入中丢失。thread/resume 用它跨 app-server 重启续接对话。
+	History []protocol.ResponseItem
 }
 
 // RegisterBuiltinTools registers all built-in tools into the given registry:
@@ -94,9 +115,9 @@ func RegisterBuiltinTools(registry *tools.ToolRegistry, apiKey, baseURL string) 
 // ToolRegistry with all desired tools registered.
 func Spawn(args ACTXArgs) (*ACTX, error) {
 	// Config is mandatory: it carries model name, policies, instructions,
-	// cwd, writable roots, and the tools mode.
+	// cwd, and writable roots.
 	// Config 是必需的：它携带模型名、策略、系统提示词、工作目录、
-	// 可写根目录以及工具模式。
+	// 可写根目录。
 	if args.Config == nil {
 		return nil, fmt.Errorf("config is required")
 	}
@@ -109,12 +130,10 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 			return nil, fmt.Errorf("either ModelClient or APIKey must be provided")
 		}
 		// Build an OpenAI-compatible streaming client bound to the
-		// configured model and endpoint. The provider's api_style selects
-		// the Chat Completions or Responses wire format.
-		// 构建绑定到所配置模型与端点的 OpenAI 兼容流式客户端。
-		// 提供商的 api_style 选择 Chat Completions 或 Responses 传输格式。
+		// configured model and endpoint, speaking the Responses API.
+		// 构建绑定到所配置模型与端点的 OpenAI 兼容流式客户端，
+		// 使用 Responses API 传输格式。
 		args.ModelClient = model.NewModelClient(args.APIKey, args.Config.Model, args.BaseURL)
-		args.ModelClient.SetAPIStyle(args.Config.APIStyle)
 	}
 	// Provider-specific top-level request fields (e.g. reasoning knobs)
 	// from providers.json ride along on every request.
@@ -175,10 +194,12 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 	// Session 保存单条会话的运行时状态。txSub 与 rxEvent 与 ACTX
 	// 共享，双方操作同一条管道。
 	session := &Session{
-		// Fresh unique identifiers for this session and its thread.
-		// 为本会话及其线程生成新的唯一标识。
-		id:       protocol.NewSessionId(),
-		threadID: protocol.NewThreadId(),
+		// Fresh session id; the thread id reuses the caller-supplied one
+		// (the saved conversation id) when present so logs and archives
+		// key off the same identifier.
+		// 会话 id 重新生成；线程 id 在调用方提供时（已保存的会话 id）
+		// 沿用之，使日志与存档使用同一标识。
+		id: protocol.NewSessionId(),
 		// Runtime configuration snapshot (policies, model, instructions).
 		// 运行时配置快照（策略、模型、系统提示词）。
 		config: args.Config,
@@ -210,19 +231,67 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 		// 上面加载的技能，用于渲染提示词技能清单。
 		skills: loadedSkills,
 	}
+	// Thread id: reuse the caller-supplied id (the saved conversation id)
+	// when present so the per-thread log file is locatable by it; only
+	// generate a fresh one otherwise.
+	// 线程 id：调用方提供时（已保存的会话 id）沿用之，使日志文件可由
+	// 该 id 定位；否则才新生成。
+	if args.ThreadID != "" {
+		session.threadID = protocol.ThreadId(args.ThreadID)
+	} else {
+		session.threadID = protocol.NewThreadId()
+	}
 	// ContextManager stores the conversation history; its first item is
 	// the system message built from BaseInstructions.
 	// ContextManager 存储对话历史；其首项是由 BaseInstructions
 	// 构建的 system 消息。
 	session.context = NewContextManager(args.Config.BaseInstructions)
-	// Per-thread model I/O log under .actx/logs/<threadID>.log: one file per
-	// conversation (window/task). Every submission of the thread appends to
-	// the same file, with its own Turn banner inside; nil (and silently
-	// skipped) if the file cannot be created.
-	// 按线程划分的模型输入输出日志，位于 .actx/logs/<threadID>.log：
-	// 每段对话（窗口/任务）一个文件。线程内的每次提交都追加到同一文件，
-	// 各自带 Turn 横幅；文件无法创建时为 nil（写入被静默跳过）。
-	session.turnLog = NewTurnLogger(session.threadID)
+	// Seed restored history (thread/resume) BEFORE installing the rollout
+	// hook, so the persisted items land in the context without being
+	// re-recorded into a fresh rollout file.
+	// 在安装 rollout 钩子之前灌入恢复的历史（thread/resume），使持久化
+	// 条目进入上下文但不会被重复写入新的 rollout 文件。
+	for _, item := range args.History {
+		session.context.Append(item)
+	}
+	// Rollout recorder: persists every subsequently appended item to
+	// <ACTXHome>/rollouts/<threadID>.json. The hook is installed
+	// after history seeding (above) and fires outside the context lock.
+	// Save failures are non-fatal: the log keeps running, persistence
+	// just lags.
+	// rollout 记录器：把此后每个追加的条目持久化到
+	// <ACTXHome>/rollouts/<threadID>.json。钩子在灌入历史（上
+	// 述）之后安装，并在上下文锁外触发。保存失败不视为致命错误：
+	// 日志照常运行，只是持久化滞后。
+	if args.Config.ACTXHome != "" {
+		now := time.Now()
+		session.rollout = rollout.NewRecorder(
+			filepath.Join(args.Config.ACTXHome, "rollouts"),
+			rollout.SessionMeta{
+				SessionID: protocol.SessionId(session.threadID),
+				ThreadID:  session.threadID,
+				Model:     args.Config.Model,
+				Provider:  args.Config.ModelProvider,
+				Cwd:       args.Config.Cwd,
+				CreatedAt: now,
+				UpdatedAt: now,
+				Platform:  runtime.GOOS + "/" + runtime.GOARCH,
+				Config:    args.Config,
+			})
+		session.context.SetOnAppend(func(item protocol.ResponseItem) {
+			session.rollout.Record(item)
+			_ = session.rollout.Save()
+		})
+	}
+	// Per-thread model I/O log under ~/.ACTX/logs/<threadID>.log: one file
+	// per conversation (window/task), keyed by the thread id alone so a
+	// restart that re-opens the same conversation appends to the same file.
+	// Nil (and silently skipped) if the file cannot be created.
+	// 按线程划分的模型输入输出日志，位于 ~/.ACTX/logs/<threadID>.log：
+	// 每段对话（窗口/任务）一个文件，仅以线程 id 为键，因此重启后重新
+	// 打开同一段对话会续写同一个文件。文件无法创建时为 nil（写入被
+	// 静默跳过）。
+	session.turnLog = NewTurnLogger(session.threadID, args.Config.ACTXHome)
 	// Snapshot the active config (model/provider/baseURL/api style/
 	// policies) into the turn logger so every "[request body]" section is
 	// preceded by a "[config]" section — wiring mistakes become obvious

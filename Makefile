@@ -1,11 +1,12 @@
 # ACTX CLI Makefile
-# 主要目标: build / run / test / vet / fmt / clean
+# 主要目标: build / run / test / vet / fmt / front / clean
 
-BINARY   := actx
-PKG      := ./...
-MAIN     := ./cmd/actx
+BINARY    := actx
+PKG       := ./...
+MAIN      := ./cmd/actx
+FRONT_DIR := app/front
 
-.PHONY: all build run test vet fmt tidy clean install help
+.PHONY: all build run test vet fmt tidy front front-installer clean install help
 
 all: fmt vet build
 
@@ -33,9 +34,18 @@ fmt:
 tidy:
 	go mod tidy
 
+## front: 打包 Electron 前端（目录包），后端 actx.exe 一并打入 resources
+front: build
+	cd $(FRONT_DIR) && pnpm install && pnpm exec electron-builder --dir
+
+## front-installer: 打包前端并生成安装程序（Windows 为 NSIS 安装包）
+front-installer: build
+	cd $(FRONT_DIR) && pnpm install && pnpm exec electron-builder
+
 ## clean: 删除编译产物
 clean:
 	rm -f $(BINARY).exe
+	rm -rf $(FRONT_DIR)/dist
 
 ## install: 安装到 GOPATH/bin
 install:

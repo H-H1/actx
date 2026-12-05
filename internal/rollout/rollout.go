@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/H-H1/actx/internal/config"
 	"github.com/H-H1/actx/internal/protocol"
 )
 
@@ -42,6 +43,17 @@ type SessionMeta struct {
 	// UpdatedAt is the last update time of the session.
 	// UpdatedAt 是会话的最后更新时间。
 	UpdatedAt time.Time `json:"updated_at"`
+	// Platform is the OS/arch the session runs on, e.g. "windows/amd64".
+	// Platform 是会话运行的操作系统/架构，如 "windows/amd64"。
+	Platform string `json:"platform,omitempty"`
+	// Config is a snapshot of the session's active configuration (model,
+	// provider, base URL, API style, approval/sandbox policies, tools mode,
+	// reasoning settings...), mirroring the "[config]" section of the
+	// per-thread log. Nil for rollouts saved before this field existed.
+	// Config 是会话生效配置的快照（模型、供应商、baseURL、协议、审批/
+	// 沙箱策略、工具模式、推理设置等），与按线程日志的 "[config]" 段
+	// 一致。此字段加入之前保存的 rollout 为 nil。
+	Config *config.Config `json:"config,omitempty"`
 }
 
 // RolloutEntry represents a single item in the rollout history.
@@ -89,21 +101,29 @@ func NewRecorder(rolloutDir string, meta SessionMeta) *Recorder {
 	}
 }
 
-// Record appends a ResponseItem to the rollout.
-// Record 向灰度发布追加一个 ResponseItem。
+// Record appends a ResponseItem to the rollout and refreshes the session's
+// UpdatedAt timestamp so ListSessions ordering stays meaningful.
+// Record 向 rollout 追加一个 ResponseItem，并刷新会话的 UpdatedAt
+// 时间戳，使 ListSessions 的排序保持有意义。
 func (r *Recorder) Record(item protocol.ResponseItem) {
+	now := time.Now()
 	r.entries = append(r.entries, RolloutEntry{
-		Timestamp: time.Now(),
+		Timestamp: now,
 		Item:      item,
 	})
+	r.meta.UpdatedAt = now
 }
 
-// Save writes the rollout to disk.
-// Save 将灰度发布写入磁盘。
+// Save writes the rollout to disk atomically as a flat file
+// <rolloutDir>/<sessionID>.json: the JSON document is written to a
+// temporary file first, then renamed over the final path so a crash
+// mid-write never leaves a truncated rollout behind.
+// Save 把 rollout 以扁平文件 <rolloutDir>/<sessionID>.json 原子化地写入
+// 磁盘：JSON 文档先写入临时文件，再用 rename 覆盖最终路径，写入中途
+// 崩溃也不会留下被截断的 rollout。
 func (r *Recorder) Save() error {
-	sessionDir := filepath.Join(r.dir, r.meta.SessionID)
-	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
-		return fmt.Errorf("create session dir: %w", err)
+	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+		return fmt.Errorf("create rollout dir: %w", err)
 	}
 
 	rollout := Rollout{
@@ -116,9 +136,14 @@ func (r *Recorder) Save() error {
 		return fmt.Errorf("marshal rollout: %w", err)
 	}
 
-	path := filepath.Join(sessionDir, "rollout.json")
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	final := filepath.Join(r.dir, string(r.meta.SessionID)+".json")
+	tmp := final + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return fmt.Errorf("write rollout: %w", err)
+	}
+	if err := os.Rename(tmp, final); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename rollout: %w", err)
 	}
 
 	return nil
@@ -127,7 +152,7 @@ func (r *Recorder) Save() error {
 // Load reads a rollout from disk.
 // Load 从磁盘读取灰度发布。
 func Load(rolloutDir, sessionID string) (*Rollout, error) {
-	path := filepath.Join(rolloutDir, sessionID, "rollout.json")
+	path := filepath.Join(rolloutDir, sessionID+".json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read rollout: %w", err)
@@ -154,10 +179,10 @@ func ListSessions(rolloutDir string) ([]SessionMeta, error) {
 
 	var sessions []SessionMeta
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		path := filepath.Join(rolloutDir, entry.Name(), "rollout.json")
+		path := filepath.Join(rolloutDir, entry.Name())
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -179,8 +204,8 @@ func ListSessions(rolloutDir string) ([]SessionMeta, error) {
 // DeleteSession removes a saved session from disk.
 // DeleteSession 从磁盘删除已保存的会话。
 func DeleteSession(rolloutDir, sessionID string) error {
-	path := filepath.Join(rolloutDir, sessionID)
-	if err := os.RemoveAll(path); err != nil {
+	path := filepath.Join(rolloutDir, sessionID+".json")
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("delete session: %w", err)
 	}
 	return nil

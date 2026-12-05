@@ -337,7 +337,7 @@ func (s *Server) handleNewConversation(ctx context.Context, id json.RawMessage, 
 	// Spawn as a legacy thread: no thread/started notification is emitted
 	// 以 legacy 线程启动：旧代没有 thread/started 通知，不发送。
 	// for legacy threads (the old protocol has none).
-	ts, err := s.spawnThread(ctx, threadCfg, conversationID, cwd, true)
+	ts, err := s.spawnThread(ctx, threadCfg, conversationID, cwd, true, nil)
 	if err != nil {
 		s.sendError(id, ErrCodeInternal, fmt.Sprintf("failed to spawn agent: %v", err))
 		return
