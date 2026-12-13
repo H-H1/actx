@@ -166,7 +166,34 @@ const state = {
   settings: { model: '', approval: 'on-request', sandbox: '' },
   modelList: [],        // model/list 结果（当前供应商的模型）
   itemEls: new Map(),   // itemId -> card element (started -> completed updates)
+  tokens: { input: 0, output: 0 }, // 当前会话上下文用量（input 取最近一轮，output 累计）
 };
+
+/* ---------------- token 用量圆环 ----------------
+   满圈 300K：每轮 turn/tokenCount 通知带来的 inputTokens 即当前
+   上下文规模（Responses API 每轮 input 都含全部历史），output 累计。 */
+const TOKEN_RING_MAX = 300000;
+const TOKEN_RING_C = 2 * Math.PI * 15.5;
+
+function formatTokenCount(n) {
+  if (n >= 1000) return (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'K';
+  return String(n);
+}
+
+function updateTokenRing() {
+  const ring = $('token-ring');
+  const { input } = state.tokens;
+  if (!input) { ring.classList.add('hidden'); return; }
+  ring.classList.remove('hidden');
+  const ratio = Math.min(input / TOKEN_RING_MAX, 1);
+  const fg = $('token-ring-fg');
+  fg.style.strokeDasharray = TOKEN_RING_C;
+  fg.style.strokeDashoffset = TOKEN_RING_C * (1 - ratio);
+  ring.classList.toggle('warn', ratio >= 0.85);
+  $('token-ring-text').textContent = formatTokenCount(input);
+  ring.title = '上下文用量 ' + input.toLocaleString() + ' / 300K tokens'
+    + '（输出累计 ' + state.tokens.output.toLocaleString() + '）';
+}
 
 /* ---------------- theme (follow system / dark / light) ----------------
    Default is "system"; the view menu cycles system -> dark -> light and
@@ -232,6 +259,8 @@ function addSystemNote(text) {
 function clearMessages() {
   $('messages').innerHTML = '';
   state.itemEls.clear();
+  state.tokens = { input: 0, output: 0 };
+  updateTokenRing();
 }
 
 function setBusyUI(busy) {
@@ -508,6 +537,14 @@ function handleNotification(msg) {
         persistMessages();
       }
       break;
+    case 'turn/tokenCount':
+      // 每轮结束时后端回报 token 用量；input 即当前上下文规模。
+      if (params.conversationId === state.conversationId) {
+        state.tokens.input = params.inputTokens || 0;
+        state.tokens.output += params.outputTokens || 0;
+        updateTokenRing();
+      }
+      break;
     case 'error':
       showErrorBar(params.message || '服务端错误');
       break;
@@ -780,6 +817,20 @@ function renderProviderSelect(providers) {
 function selectProvider(p) {
   mpSelected = p.name;
   $('mp-provider').value = p.name;
+  // 本地配置读取提示：表单里的值来自 ~/.ACTX/providers.json 时明示给用户。
+  const note = $('mp-local-note');
+  const hasLocal = p.hasKey || p.baseUrl || (p.models && p.models.length);
+  if (hasLocal) {
+    const bits = [];
+    bits.push(p.hasKey ? 'API Key 已保存（不回显）' : 'API Key 未配置');
+    if (p.models && p.models.length) bits.push('模型 ' + p.models.join('、'));
+    if (p.baseUrl) bits.push('地址 ' + p.baseUrl);
+    note.textContent = '已读取本地配置：' + bits.join('，');
+    note.classList.remove('hidden');
+  } else {
+    note.textContent = '';
+    note.classList.add('hidden');
+  }
   $('mp-key').value = '';
   $('mp-baseurl').value = p.baseUrl || '';
   $('mp-model').value = (p.models && p.models[0]) || '';
@@ -790,8 +841,49 @@ function selectProvider(p) {
   $('mp-summary').value = p.reasoningSummary || '';
   $('mp-instructions').value = p.baseInstructions || '';
   $('mp-websearch').checked = !!p.toolsWebSearch;
-  $('mp-ctxwin').value = p.modelContextWindow || '';
+  // 上下文窗口滑块：20K–100K、步进 10K，默认停在 30K 档。已存值在
+  // 范围内则勾选自定义并定位到最近档位；否则保持"使用模型默认"。
+  const ctxCustom = $('mp-ctxwin-custom');
+  const ctxRange = $('mp-ctxwin');
+  const saved = parseInt(p.modelContextWindow, 10);
+  if (saved > 0) {
+    ctxCustom.checked = true;
+    ctxRange.disabled = false;
+    ctxRange.value = Math.min(Math.max(saved, 20000), 100000);
+    updateCtxWinLabel();
+  } else {
+    ctxCustom.checked = false;
+    ctxRange.disabled = true;
+    ctxRange.value = 30000;
+    $('mp-ctxwin-label').textContent = '使用模型默认';
+  }
   if (p.console) $('mp-key').placeholder = '粘贴 API Key（' + p.console + ' 获取）';
+  // 表单值已按该厂商刷新，同步高级下拉框触发按钮上的文案。
+  refreshFancySelects();
+  // 官网入口：跳转该厂商的控制台去申请 Key / 开通付费。
+  const consoleBox = $('mp-console');
+  if (p.console) {
+    consoleBox.classList.remove('hidden');
+    const link = $('mp-console-link');
+    link.textContent = p.console;
+    link.dataset.href = p.console;
+  } else {
+    consoleBox.classList.add('hidden');
+  }
+}
+
+// 保存失败的中文提示：后端校验信息是英文技术文案，按关键词映射成可操作的提示，
+// 未识别的统一给通用文案，不透传原始错误。
+function friendlySaveError(message) {
+  const msg = String(message || '');
+  if (/invalid approvalPolicy/.test(msg)) return '审批策略无效，请重新选择';
+  if (/invalid sandboxPolicy/.test(msg)) return '沙箱策略无效，请重新选择';
+  if (/unknown provider/.test(msg)) return '未知的模型厂商，请重新选择';
+  if (/extraParams/.test(msg)) return '推理参数格式错误，需要 JSON 对象，例如 {"reasoning": {"enabled": true}}';
+  if (/reasoningEffort/.test(msg)) return '推理强度取值无效';
+  if (/reasoningSummary/.test(msg)) return '推理摘要取值无效';
+  if (/invalid modelProvider\/save params/.test(msg)) return '表单参数不完整，请检查后重试';
+  return '保存失败，请检查配置后重试';
 }
 
 async function saveModelProvider() {
@@ -823,8 +915,10 @@ async function saveModelProvider() {
   if (extra) params.extraParams = extra;
   const instructions = $('mp-instructions').value.trim();
   if (instructions) params.baseInstructions = instructions;
-  const ctxWin = parseInt($('mp-ctxwin').value, 10);
-  if (ctxWin > 0) params.modelContextWindow = ctxWin;
+  // 只在勾选"自定义上下文窗口"时保存；否则沿用模型默认。
+  if ($('mp-ctxwin-custom').checked) {
+    params.modelContextWindow = parseInt($('mp-ctxwin').value, 10);
+  }
   try {
     const res = await actx.rpc.request('modelProvider/save', params);
     $('mp-modal').classList.add('hidden');
@@ -833,11 +927,101 @@ async function saveModelProvider() {
     await loadModels();
     toast('已启用 ' + mpSelected + '（' + state.settings.model + '），新会话生效');
   } catch (err) {
-    toast('保存失败：' + err.message);
+    toast(friendlySaveError(err && err.message));
   }
 }
 
+/* ---------------- 高级下拉框（fancy select） ----------------
+   把原生 <select> 包装成自定义下拉：触发按钮 + 弹出列表 + 选中勾标，
+   视觉与整体主题一致。原生 select 仍留在 DOM 中作为唯一数据源
+   （视觉隐藏），既有读写 value / 监听 change 的代码完全不受影响。 */
+const fancySelects = new Map(); // select element -> { root, label }
+
+function fancyRefresh(select) {
+  const ui = fancySelects.get(select);
+  if (!ui) return;
+  const opt = select.selectedOptions[0];
+  ui.label.textContent = opt ? opt.textContent : '';
+}
+
+function fancyCloseAll() {
+  for (const ui of fancySelects.values()) ui.root.classList.remove('open');
+}
+
+function enhanceSelect(select) {
+  if (fancySelects.has(select)) return;
+  const root = document.createElement('div');
+  root.className = 'fancy-select';
+  select.parentNode.insertBefore(root, select);
+  root.appendChild(select); // 原生 select 被 CSS 视觉隐藏，仅作数据源
+
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'fancy-trigger';
+  const label = document.createElement('span');
+  label.className = 'fancy-label';
+  const caret = document.createElement('span');
+  caret.className = 'fancy-caret';
+  trigger.append(label, caret);
+
+  const popup = document.createElement('div');
+  popup.className = 'fancy-popup';
+
+  root.append(trigger, popup);
+
+  // 每次展开都按 select 当前 options 重建列表（厂商选项是动态生成的）。
+  const rebuild = () => {
+    popup.innerHTML = '';
+    Array.from(select.options).forEach((opt) => {
+      const item = document.createElement('div');
+      item.className = 'fancy-item' + (opt.selected ? ' selected' : '');
+      const check = document.createElement('span');
+      check.className = 'fancy-check';
+      check.textContent = opt.selected ? '✓' : '';
+      const text = document.createElement('span');
+      text.className = 'fancy-text';
+      text.textContent = opt.textContent;
+      item.append(check, text);
+      item.addEventListener('click', () => {
+        select.value = opt.value;
+        select.dispatchEvent(new Event('change'));
+        rebuild();
+        root.classList.remove('open');
+      });
+      popup.appendChild(item);
+    });
+    fancyRefresh(select);
+  };
+
+  trigger.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const willOpen = !root.classList.contains('open');
+    fancyCloseAll();
+    if (willOpen) { rebuild(); root.classList.add('open'); }
+  });
+  root.addEventListener('keydown', (e) => { if (e.key === 'Escape') root.classList.remove('open'); });
+
+  fancySelects.set(select, { root, label });
+  fancyRefresh(select);
+}
+
+// select.value 被代码直接赋值后调用，同步触发按钮上的文案。
+function refreshFancySelects() {
+  for (const sel of fancySelects.keys()) fancyRefresh(sel);
+}
+
+// 点击组件外部时收起所有弹出列表。
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.fancy-select')) fancyCloseAll();
+});
+
 function bindModelUI() {
+  // 官网链接：经主进程用系统浏览器打开（CSP 不放行外链导航）。
+  $('mp-console-link').addEventListener('click', (e) => {
+    e.preventDefault();
+    const href = e.currentTarget.dataset.href || '';
+    if (/^https?:\/\//.test(href) && actx.window && actx.window.openExternal) actx.window.openExternal(href);
+  });
   $('model-btn').addEventListener('click', (e) => {
     e.stopPropagation();
     toggleModelPanel();
@@ -859,6 +1043,23 @@ function bindModelUI() {
     if (e.target === $('mp-modal')) $('mp-modal').classList.add('hidden');
   });
   $('mp-save').addEventListener('click', saveModelProvider);
+  // 模型配置弹窗里的 5 个下拉框统一升级为自定义高级样式。
+  ['mp-provider', 'mp-approval', 'mp-sandbox', 'mp-effort', 'mp-summary']
+    .forEach((id) => enhanceSelect($(id)));
+  // 上下文窗口滑块：勾选"自定义"才可拖动；拖动时实时刷新档位文案。
+  $('mp-ctxwin-custom').addEventListener('change', (e) => {
+    const range = $('mp-ctxwin');
+    range.disabled = !e.target.checked;
+    if (e.target.checked) updateCtxWinLabel();
+    else $('mp-ctxwin-label').textContent = '使用模型默认';
+  });
+  $('mp-ctxwin').addEventListener('input', updateCtxWinLabel);
+}
+
+// 上下文窗口滑块的档位文案，例如 "30K（30,000 tokens）"。
+function updateCtxWinLabel() {
+  const v = parseInt($('mp-ctxwin').value, 10);
+  if (v > 0) $('mp-ctxwin-label').textContent = (v / 1000) + 'K（' + v.toLocaleString() + ' tokens）';
 }
 
 /* ---------------- UI bindings ---------------- */
@@ -1119,7 +1320,9 @@ function renderWorkspaceList(selected) {
     li.title = title || name;
     const label = document.createElement('span');
     label.className = 'ws-item-name';
-    label.textContent = name;
+    // 空名是内置的“默认工作区”（仓库根目录），显示占位文字而不是空白。
+    // Empty name is the built-in default workspace (repo root).
+    label.textContent = name || '默认';
     li.appendChild(label);
     if (name) {
       // 右侧三点按钮：悬停显示，点开置顶/删除菜单

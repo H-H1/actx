@@ -49,7 +49,7 @@ type Session struct {
 	config *config.Config
 	// client is the model API client; runTurn calls client.Stream to
 	// issue SSE streaming requests.
-	// client 是模型 API 客户端；runTurn 调用 client.Stream
+	// client 是模型 API 客户端；runTurn 调用 client.Stream1
 	// 发起 SSE 流式请求。
 	client *model.ModelClient
 	// registry holds the tool executors; registry.Specs() produces the

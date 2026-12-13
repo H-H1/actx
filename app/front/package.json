@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "description": "ACTX Electron desktop frontend for `actx app-server` (JSON-RPC over stdio)",
   "main": "main.js",
+  "homepage": "https://github.com/h-h1/actx",
+  "author": "h-h1 <h-h1@users.noreply.github.com>",
   "scripts": {
     "prestart": "node build-backend.js",
     "start": "electron .",
@@ -20,7 +22,18 @@
     "appId": "com.h-h1.actx",
     "productName": "ACTX",
     "directories": {
-      "output": "dist"
+      "output": "release"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "extraResources": [
+      { "from": "../../skills", "to": "skills" }
+    ],
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "allowElevation": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
     },
     "files": [
       "main.js",
@@ -28,11 +41,14 @@
       "renderer/**/*"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "extraResources": [
         { "from": "../../actx.exe", "to": "actx.exe" }
       ]
     },
     "linux": {
+      "category": "Development",
+      "icon": "build/icons/",
       "extraResources": [
         { "from": "../../actx-linux", "to": "actx" }
       ]

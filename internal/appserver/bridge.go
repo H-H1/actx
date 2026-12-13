@@ -194,8 +194,14 @@ func (s *Server) bridgeEvent(threadID string, ts *threadState, ev protocol.Event
 		return
 
 	case protocol.EvTokenCount:
-		// Could emit token count notification if needed.
-		// 如果需要，可以发出令牌计数通知。
+		// Surface per-turn token usage so clients can show context usage.
+		// 透传每轮 token 用量，供客户端展示上下文占用。
+		s.sendNotification("turn/tokenCount", map[string]any{
+			"conversationId": threadID,
+			"turnId":         turnID,
+			"inputTokens":    msg.InputTokens,
+			"outputTokens":   msg.OutputTokens,
+		})
 		return
 
 	case protocol.EvTurnComplete:

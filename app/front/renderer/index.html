@@ -11,7 +11,7 @@
 <!-- ============ 自定义标题栏 ============ -->
 <header id="titlebar">
   <div class="tb-left">
-    <div class="tb-brand"><span class="tb-logo">a</span>ACTX</div>
+    <div class="tb-brand"><img class="tb-logo" src="./logo.png" alt="" draggable="false">ACTX</div>
     <nav class="tb-menus">
       <div class="tb-menu">
         <button class="tb-menu-label">文件</button>
@@ -178,7 +178,7 @@
 
     <div id="chat-scroll">
       <div id="hero">
-        <div class="hero-logo">a</div>
+        <img class="hero-logo" src="./logo.png" alt="ACTX" draggable="false">
         <h1>不止于编程</h1>
         <p>用 actx 创造了不起的事物</p>
       </div>
@@ -196,6 +196,14 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
         </button>
         <span class="composer-spacer"></span>
+        <!-- 上下文 token 用量圆环：满圈 300K，数据来自 turn/tokenCount 通知 -->
+        <div id="token-ring" class="token-ring hidden" title="上下文用量">
+          <svg viewBox="0 0 36 36">
+            <circle class="token-ring-bg" cx="18" cy="18" r="15.5"></circle>
+            <circle class="token-ring-fg" id="token-ring-fg" cx="18" cy="18" r="15.5"></circle>
+          </svg>
+          <span id="token-ring-text">0</span>
+        </div>
         <button id="model-btn" class="mini-select model-btn" title="选择模型">
           <span id="model-btn-label">加载中…</span><span class="model-caret">▾</span>
         </button>
@@ -262,6 +270,12 @@
     <div class="modal-head"><span>模型管理</span><button id="mp-close" class="modal-x" title="关闭">&times;</button></div>
     <label class="modal-label">模型厂商</label>
     <select id="mp-provider" class="modal-input"></select>
+    <!-- 本地配置读取提示：选中厂商若在 ~/.ACTX/providers.json 已有保存，明示读取结果 -->
+    <div id="mp-local-note" class="mp-local-note hidden"></div>
+    <div id="mp-console" class="mp-console hidden">
+      <label class="modal-label">申请付费模型官网</label>
+      <a href="#" id="mp-console-link"></a>
+    </div>
     <div id="mp-form">
       <div class="mp-field">
         <label class="modal-label">API Key</label>
@@ -318,9 +332,14 @@
         <textarea id="mp-instructions" class="modal-input" rows="3" placeholder="覆盖内置系统提示词"></textarea>
       </div>
       <label class="modal-check"><input id="mp-websearch" type="checkbox" /> 启用 web_search 工具</label>
-      <div class="mp-field">
-        <label class="modal-label">上下文窗口 token（可选，留空用默认）</label>
-        <input id="mp-ctxwin" class="modal-input" type="number" min="0" placeholder="例如 128000" />
+      <div class="mp-field mp-span">
+        <label class="modal-label">上下文窗口 token<span id="mp-ctxwin-label" class="ctxwin-value">使用模型默认</span></label>
+        <input id="mp-ctxwin" class="ctxwin-range" type="range" min="20000" max="100000" step="10000" value="30000" disabled />
+        <div class="ctxwin-ticks">
+          <span>20K</span><span>30K</span><span>40K</span><span>50K</span><span>60K</span>
+          <span>70K</span><span>80K</span><span>90K</span><span>100K</span>
+        </div>
+        <label class="modal-check"><input id="mp-ctxwin-custom" type="checkbox" /> 自定义上下文窗口（不勾选则使用模型默认）</label>
       </div>
       <p class="mp-hint mp-span">密钥仅保存在本机 ~/.ACTX/providers.json（权限 0600），不会上传。</p>
     </div>

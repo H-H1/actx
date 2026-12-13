@@ -123,6 +123,23 @@ type LegacyTurnCompletedParams struct {
 	TurnID string `json:"turnId"`
 }
 
+// LegacyTokenCountParams is used for the turn/tokenCount notification.
+// LegacyTokenCountParams 用于 turn/tokenCount 通知。
+type LegacyTokenCountParams struct {
+	// ConversationID is the id of the conversation owning the turn.
+	// ConversationID 是轮次所属会话的 id。
+	ConversationID string `json:"conversationId"`
+	// TurnID is the id of the finished turn.
+	// TurnID 是已完成轮次的 id。
+	TurnID string `json:"turnId"`
+	// InputTokens is the prompt size (whole context) of the last model call.
+	// InputTokens 是最近一次模型调用的提示规模（整个上下文）。
+	InputTokens int `json:"inputTokens"`
+	// OutputTokens is the completion size of the finished turn.
+	// OutputTokens 是该轮次生成的补全规模。
+	OutputTokens int `json:"outputTokens"`
+}
+
 // LegacyTurnAbortedParams is used for the legacy turn/aborted notification.
 // LegacyTurnAbortedParams 用于旧代 turn/aborted 通知。
 type LegacyTurnAbortedParams struct {
@@ -632,6 +649,15 @@ func (s *Server) bridgeLegacyEvent(threadID string, ts *threadState, msg protoco
 		}
 		failed.Error.Message = msg.ErrorMsg
 		s.sendNotification("turn/failed", failed)
+		return
+
+	case protocol.EvTokenCount:
+		s.sendNotification("turn/tokenCount", LegacyTokenCountParams{
+			ConversationID: threadID,
+			TurnID:         turnID,
+			InputTokens:    msg.InputTokens,
+			OutputTokens:   msg.OutputTokens,
+		})
 		return
 
 	default:

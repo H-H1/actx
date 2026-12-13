@@ -4,8 +4,30 @@
 
 const { app, BrowserWindow, ipcMain, Menu, dialog } = require('electron');
 const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
+
+// Keep Electron's userData (cache, Local Storage, GPU cache, ...) inside
+// ~/.ACTX/front instead of %APPDATA%\actx-front so all ACTX data lives in
+// one place. Must run before app "ready". Migrates the legacy directory
+// once when possible; if it is locked or on another volume, start fresh.
+// 将 Electron 的 userData（缓存、Local Storage、GPU 缓存等）收敛到
+// ~/.ACTX/front，而不是 %APPDATA%\actx-front，让 ACTX 数据集中一处。
+// 必须在 app "ready" 之前执行。旧目录尽可能一次性搬移；被占用或跨卷时
+// 直接使用全新目录。
+const legacyUserData = app.getPath('userData');
+const newUserData = path.join(os.homedir(), '.ACTX', 'front');
+try {
+  if (!fs.existsSync(newUserData)) {
+    fs.mkdirSync(path.dirname(newUserData), { recursive: true });
+    if (fs.existsSync(legacyUserData)) fs.renameSync(legacyUserData, newUserData);
+  }
+} catch {
+  // Migration is best-effort only. 迁移失败不影响启动。
+}
+app.setPath('userData', newUserData);
 
 // Repo root: <repo>/app/front -> up two levels in dev; resourcesPath when packaged.
 const repoRoot = app.isPackaged ? process.resourcesPath : path.join(__dirname, '..', '..');
@@ -13,6 +35,37 @@ const repoRoot = app.isPackaged ? process.resourcesPath : path.join(__dirname, '
 // 二进制名跟随平台：Windows 为 actx.exe，其余为 actx。
 const exeName = process.platform === 'win32' ? 'actx.exe' : 'actx';
 const binPath = process.env.ACTX_BIN || path.join(repoRoot, exeName);
+
+// Install bundled skills (repo skills/, packaged to <resources>/skills) into
+// ~/.ACTX/skills. Only missing skill dirs are copied — user-modified or
+// previously installed versions are left untouched.
+// 安装内置技能（仓库 skills/，打包后位于 resources/skills）到 ~/.ACTX/skills。
+// 只复制尚不存在的技能目录，用户已修改或已安装的版本不会被覆盖。
+function installBundledSkills() {
+  const srcDir = path.join(repoRoot, 'skills');
+  const destRoot = path.join(os.homedir(), '.ACTX', 'skills');
+  try {
+    if (!fs.existsSync(srcDir)) return;
+    let n = 0;
+    for (const name of fs.readdirSync(srcDir)) {
+      const src = path.join(srcDir, name);
+      const dest = path.join(destRoot, name);
+      if (!fs.statSync(src).isDirectory()) continue;
+      // A valid skill dir carries a SKILL.md (case-insensitive); skip junk.
+      // 有效的技能目录必须带 SKILL.md（大小写不敏感），跳过无关目录。
+      const hasSkillMd = fs.readdirSync(src).some((f) => /^skill\.md$/i.test(f));
+      if (!hasSkillMd) continue;
+      if (fs.existsSync(dest)) continue;
+      fs.mkdirSync(destRoot, { recursive: true });
+      fs.cpSync(src, dest, { recursive: true });
+      n++;
+    }
+    if (n) console.log('[actx-front] installed skills:', n);
+  } catch (err) {
+    console.log('[actx-front] skills install skipped:', err.message);
+  }
+}
+installBundledSkills();
 
 let win = null;
 let child = null;
@@ -158,7 +211,10 @@ function createWindow() {
     frame: false,
     // Neutral background; the page paints its own theme via prefers-color-scheme.
     // 中性底色，页面用 prefers-color-scheme 自行绘制主题。
-    backgroundColor: '#05090b',
+    backgroundColor: '#09090b',
+    // 开发模式下 electron.exe 是默认图标，须显式指定窗口图标；
+    // 打包后 exe 自带图标，此配置不影响。
+    icon: path.join(__dirname, 'build', 'icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
