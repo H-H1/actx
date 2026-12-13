@@ -391,12 +391,12 @@ function startToolCallItem(item) {
     '</div>' +
     '<div class="tc-body">' +
       '<div class="tc-sec" data-sec="args">' +
-        '<div class="tc-sec-head"><span class="tc-sec-title">参数</span>' +
+        '<div class="tc-sec-head"><span class="tc-sec-title"></span>' +
         '<button class="tc-toggle" type="button"></button></div>' +
         '<pre class="tc-pre"></pre>' +
       '</div>' +
       '<div class="tc-sec tc-empty" data-sec="output">' +
-        '<div class="tc-sec-head"><span class="tc-sec-title">结果</span>' +
+        '<div class="tc-sec-head"><span class="tc-sec-title"></span>' +
         '<button class="tc-toggle" type="button"></button></div>' +
         '<pre class="tc-pre"></pre>' +
       '</div>' +
@@ -1334,9 +1334,8 @@ function renderWorkspaceList(selected) {
     }
     ul.appendChild(li);
   };
-  addItem('', '默认（使用仓库根目录）');
   loadWorkspaces().forEach((w) => addItem(w.name, w.path));
-  $('workspace-label').textContent = selected ? '工作区：' + selected : '工作区：默认';
+  $('workspace-label').textContent = selected ? '工作区：' + selected : '工作区：未选择';
 }
 
 async function switchWorkspace(name) {
