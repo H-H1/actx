@@ -55,7 +55,12 @@ func Apply(patch *Patch, baseDir string) (*ApplyResult, error) {
 	result := &ApplyResult{}
 
 	for _, change := range patch.Changes {
-		fullPath := filepath.Join(baseDir, change.Path)
+		// Absolute paths are used as-is; only relative paths join baseDir.
+		// 绝对路径直接使用；仅相对路径与 baseDir 拼接。
+		fullPath := change.Path
+		if !filepath.IsAbs(fullPath) {
+			fullPath = filepath.Join(baseDir, fullPath)
+		}
 
 		switch change.Op {
 		case FileOpAdd:
@@ -125,17 +130,32 @@ func applyUpdate(fullPath string, change FileChange) error {
 // applyHunk 将单个块应用到行切片中。它搜索
 // 上下文 + 删除行作为一个连续块，并用上下文 + 添加行替换它们。
 func applyHunk(lines []string, hunk Hunk) ([]string, error) {
-	// Build the search pattern: context lines followed by deletion lines.
-	// 构建搜索模式：上下文行后跟删除行。
-	searchPattern := make([]string, 0, len(hunk.Context)+len(hunk.Deletions))
-	searchPattern = append(searchPattern, hunk.Context...)
-	searchPattern = append(searchPattern, hunk.Deletions...)
+	var searchPattern, replacement []string
+	if len(hunk.Lines) > 0 {
+		// Ordered path: real patches interleave context, deletions and
+		// additions, so the search block must respect the patch order.
+		// 有序路径：真实补丁会交错出现上下文、删除和新增，搜索块必须遵循补丁顺序。
+		for _, hunkLine := range hunk.Lines {
+			if hunkLine.Kind != HunkLineAdd {
+				searchPattern = append(searchPattern, hunkLine.Text)
+			}
+		}
+		for _, hunkLine := range hunk.Lines {
+			if hunkLine.Kind != HunkLineDelete {
+				replacement = append(replacement, hunkLine.Text)
+			}
+		}
+	} else {
+		// Bucket path: hand-built hunks without ordered lines.
+		// 分桶路径：未提供有序行的手工构造块。
+		searchPattern = make([]string, 0, len(hunk.Context)+len(hunk.Deletions))
+		searchPattern = append(searchPattern, hunk.Context...)
+		searchPattern = append(searchPattern, hunk.Deletions...)
 
-	// Build the replacement: context lines followed by addition lines.
-	// 构建替换内容：上下文行后跟添加行。
-	replacement := make([]string, 0, len(hunk.Context)+len(hunk.Additions))
-	replacement = append(replacement, hunk.Context...)
-	replacement = append(replacement, hunk.Additions...)
+		replacement = make([]string, 0, len(hunk.Context)+len(hunk.Additions))
+		replacement = append(replacement, hunk.Context...)
+		replacement = append(replacement, hunk.Additions...)
+	}
 
 	if len(searchPattern) == 0 {
 		// No context or deletions: append additions at the end.

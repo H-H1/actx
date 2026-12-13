@@ -52,15 +52,59 @@ type FileChange struct {
 	// 更新操作的块
 }
 
+// HunkLineKind classifies a single ordered line inside a hunk.
+// HunkLineKind 标识块内单个有序行的类型。
+type HunkLineKind byte
+
+const (
+	HunkLineContext HunkLineKind = ' ' // Unchanged context line / 未更改的上下文行
+	HunkLineDelete  HunkLineKind = '-' // Line to remove / 要删除的行
+	HunkLineAdd     HunkLineKind = '+' // Line to insert / 要插入的行
+)
+
+// HunkLine is one ordered line of a hunk. Real patches interleave context,
+// deletions and additions, so the order matters when locating the block.
+// HunkLine 是块内的一行有序内容。真实补丁会交错出现上下文、删除和新增，定位时顺序不可丢失。
+type HunkLine struct {
+	Kind HunkLineKind
+	Text string
+}
+
 // Hunk represents a contiguous block of changes within a file update.
 // Hunk 表示文件更新中的连续更改块。
 type Hunk struct {
-	Context   []string // Unchanged context lines
+	// Lines holds the hunk lines in patch order (authoritative).
+	// Lines 按补丁顺序保存块内各行（权威数据）。
+	Lines []HunkLine
+	// Context lists unchanged context lines (order within the hunk is not
+	// preserved here; prefer Lines). Kept for backward compatibility.
+	// Context 列出未更改的上下文行（不保留块内顺序；优先使用 Lines）。保留以兼容旧用法。
+	Context []string // Unchanged context lines
 	// 未更改的上下文行
 	Deletions []string // Lines to remove
 	// 要删除的行
 	Additions []string // Lines to add
 	// 要添加的行
+}
+
+// isEmpty reports whether the hunk carries no change at all.
+// isEmpty 报告该块是否完全为空。
+func (h *Hunk) isEmpty() bool {
+	return len(h.Lines) == 0 && len(h.Context) == 0 && len(h.Deletions) == 0 && len(h.Additions) == 0
+}
+
+// addLine appends one ordered hunk line and mirrors it into the buckets.
+// addLine 追加一行有序内容，并同步写入分桶字段。
+func (h *Hunk) addLine(kind HunkLineKind, text string) {
+	h.Lines = append(h.Lines, HunkLine{Kind: kind, Text: text})
+	switch kind {
+	case HunkLineAdd:
+		h.Additions = append(h.Additions, text)
+	case HunkLineDelete:
+		h.Deletions = append(h.Deletions, text)
+	default:
+		h.Context = append(h.Context, text)
+	}
 }
 
 // Patch represents a complete apply_patch operation containing multiple file changes.
@@ -98,7 +142,7 @@ func Parse(input string) (*Patch, error) {
 		if currentHunk != nil && currentChange != nil {
 			// Only append non-empty hunks (those with context, deletions, or additions).
 			// 仅追加非空块（那些包含上下文、删除或添加的块）。
-			if len(currentHunk.Context) > 0 || len(currentHunk.Deletions) > 0 || len(currentHunk.Additions) > 0 {
+			if !currentHunk.isEmpty() {
 				currentChange.Hunks = append(currentChange.Hunks, *currentHunk)
 			}
 			currentHunk = nil
@@ -154,7 +198,7 @@ func Parse(input string) (*Patch, error) {
 			// it and start a new one (which may be empty if the next marker
 			// 并开始一个新块（如果下一个标记是 *** End File，则新块可能为空）。
 			// is *** End File).
-			if currentHunk != nil && (len(currentHunk.Context) > 0 || len(currentHunk.Deletions) > 0 || len(currentHunk.Additions) > 0) {
+			if currentHunk != nil && !currentHunk.isEmpty() {
 				finishHunk()
 			}
 			if currentChange == nil {
@@ -174,11 +218,14 @@ func Parse(input string) (*Patch, error) {
 			// 块内：+ 前缀 = 添加，- 前缀 = 删除，否则为上下文。
 			switch {
 			case strings.HasPrefix(line, "+"):
-				currentHunk.Additions = append(currentHunk.Additions, strings.TrimPrefix(line, "+"))
+				currentHunk.addLine(HunkLineAdd, strings.TrimPrefix(line, "+"))
 			case strings.HasPrefix(line, "-"):
-				currentHunk.Deletions = append(currentHunk.Deletions, strings.TrimPrefix(line, "-"))
+				currentHunk.addLine(HunkLineDelete, strings.TrimPrefix(line, "-"))
 			default:
-				currentHunk.Context = append(currentHunk.Context, line)
+				// Context lines carry a single leading space as the format
+				// marker; keep the original content without that marker.
+				// 上下文行以单个前导空格作为格式标记；保留去掉标记后的原始内容。
+				currentHunk.addLine(HunkLineContext, strings.TrimPrefix(line, " "))
 			}
 
 		case currentChange != nil && currentChange.Op == FileOpDelete:

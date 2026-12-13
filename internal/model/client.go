@@ -204,12 +204,21 @@ func NewModelClient(apiKey, model, baseURL string) *ModelClient {
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
+	// No Client.Timeout: it covers the whole response-body lifecycle and
+	// would kill long streaming turns mid-flight. Instead the transport
+	// bounds time-to-first-header, and responses.go bounds per-stream
+	// silence via the idle watchdog.
+	// 不设置 Client.Timeout：它覆盖整个响应体生命周期，会在流式中途腰斩
+	// 长推理轮次。改为由 transport 限定响应头到达时限，responses.go 用
+	// 空闲看门狗限定流的静默时长。
 	return &ModelClient{
 		apiKey:  apiKey,
 		baseURL: baseURL,
 		model:   model,
 		httpClient: &http.Client{
-			Timeout: 120 * time.Second, // 2 minute timeout for the entire request
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 60 * time.Second,
+			},
 		},
 	}
 }

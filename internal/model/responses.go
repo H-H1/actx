@@ -4,11 +4,89 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/H-H1/actx/internal/protocol"
 )
+
+// streamIdleTimeout bounds how long a /responses SSE stream may stay
+// completely silent. Reasoning models legitimately pause between deltas, but
+// a healthy stream never goes byte-silent for minutes; past this threshold
+// the connection is dead and must be torn down so the turn can abort.
+// Overridable via ACTX_STREAM_IDLE_TIMEOUT (Go duration, e.g. "30s") for
+// tests and constrained environments.
+// streamIdleTimeout 限定 /responses SSE 流允许的完全静默时长。推理模型在
+// 增量之间合理停顿是正常的，但健康的流绝不会连续数分钟一个字节都不来；
+// 超过该阈值即视为连接已死，必须拆除，让该轮能够中止。可通过
+// ACTX_STREAM_IDLE_TIMEOUT（Go 时长，如 "30s"）为测试或受限环境覆盖。
+func streamIdleTimeout() time.Duration {
+	if v := os.Getenv("ACTX_STREAM_IDLE_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 3 * time.Minute
+}
+
+// idleTimeoutBody closes the underlying body when no bytes arrive within the
+// timeout, turning a stalled stream into a scanner read error. Reads run on
+// the scanner goroutine; the watchdog runs on its own goroutine and only
+// closes the body, which unblocks the pending read.
+// idleTimeoutBody 在超时内无字节到达时关闭底层 body，把停滞的流转成
+// scanner 读取错误。Read 运行在 scanner goroutine 上；看门狗运行在独立
+// goroutine 上，只负责关闭 body 以解除阻塞的读取。
+type idleTimeoutBody struct {
+	rc       io.ReadCloser
+	timeout  time.Duration
+	lastRead atomic.Int64
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newIdleTimeoutBody(rc io.ReadCloser, timeout time.Duration) *idleTimeoutBody {
+	b := &idleTimeoutBody{rc: rc, timeout: timeout, done: make(chan struct{})}
+	b.lastRead.Store(time.Now().UnixNano())
+	go b.watch()
+	return b
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) watch() {
+	ticker := time.NewTicker(b.timeout / 4)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-b.done:
+			return
+		case <-ticker.C:
+			last := time.Unix(0, b.lastRead.Load())
+			if time.Since(last) > b.timeout {
+				// Closing the body aborts any blocked Read in the scanner.
+				// 关闭 body 以中止 scanner 中阻塞的 Read。
+				b.rc.Close()
+				return
+			}
+		}
+	}
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.once.Do(func() { close(b.done) })
+	return b.rc.Close()
+}
 
 // responsesRequest is the JSON body sent to the /responses endpoint.
 // responsesRequest 是发送到 /responses 端点的 JSON 请求体。
@@ -334,7 +412,16 @@ func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model 
 	}
 
 	events := make(chan ResponseEvent)
-	scanner := NewSSEScanner(resp.Body)
+	// A stalled provider stream (no bytes at all) must surface as a scanner
+	// error instead of blocking scanner.Next() forever. Wrap the body with an
+	// idle watchdog: when nothing arrives within streamIdleTimeout the body
+	// is closed, the blocked read fails, and the post-loop handler emits an
+	// EventError so the turn aborts cleanly.
+	// 停滞的供应商流（完全无字节）必须以 scanner 错误浮现，而不是让
+	// scanner.Next() 永久阻塞。用空闲看门狗包装 body：streamIdleTimeout
+	// 内无任何数据到达就关闭 body，阻塞的读取随之失败，循环后的处理
+	// 会发出 EventError，使该轮干净地中止。
+	scanner := NewSSEScanner(newIdleTimeoutBody(resp.Body, streamIdleTimeout()))
 
 	go func() {
 		defer resp.Body.Close()
@@ -496,7 +583,7 @@ func (c *ModelClient) streamResponses(ctx context.Context, prompt Prompt, model 
 		if err := scanner.Err(); err != nil {
 			select {
 			case <-ctx.Done():
-			case events <- ResponseEvent{Type: EventError}:
+			case events <- ResponseEvent{Type: EventError, Err: fmt.Errorf("stream read: %w", err)}:
 			}
 		}
 	}()

@@ -534,10 +534,16 @@ func (s *Session) executeToolCall(ctx context.Context, turnID protocol.TurnId, i
 		s.turnLog.LogItem(output.ToResponseItem(item.CallID))
 	}
 	// Report the tool result to UI consumers (same text the model receives).
-	// 把工具结果上报给 UI 消费方（与模型收到的文本一致）。
-	resultText := output.LogPreview()
+	// A failed Dispatch returns a nil output; guard the preview so tool
+	// errors surface as respond_to_model feedback instead of a panic.
+	// 把工具结果上报给 UI 消费方（与模型收到的文本一致）。Dispatch 失败时
+	// output 为 nil，必须先判空，让工具错误以 respond_to_model 反馈浮现，
+	// 而不是引发 panic。
+	var resultText string
 	if err != nil {
 		resultText = "error: " + err.Error()
+	} else {
+		resultText = output.LogPreview()
 	}
 	s.sendEvent(protocol.ToolCallEndEvent(turnID, item.CallID, item.Name, resultText))
 	return output, err

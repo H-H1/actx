@@ -212,3 +212,157 @@ func TestFormatPatch(t *testing.T) {
 		t.Errorf("expected 1 change after round-trip, got %d", len(parsed.Changes))
 	}
 }
+
+func TestParseUpdateContextStripsMarkerSpace(t *testing.T) {
+	input := "*** Begin Patch\n" +
+		"*** Update File: code.py\n" +
+		"@@\n" +
+		" def example():\n" +
+		"-    pass\n" +
+		"+    return 123\n" +
+		"*** End Patch"
+
+	patch, err := Parse(input)
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+
+	hunk := patch.Changes[0].Hunks[0]
+	if len(hunk.Context) != 1 || hunk.Context[0] != "def example():" {
+		t.Errorf("context must lose its marker space, got %q", hunk.Context)
+	}
+	if len(hunk.Additions) != 1 || hunk.Additions[0] != "    return 123" {
+		t.Errorf("addition indentation must be preserved, got %q", hunk.Additions)
+	}
+}
+
+func TestApplyUpdatePreservesIndentation(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	initialContent := "import re\n\n\ndef example():\n    pass\n"
+	path := filepath.Join(tmpDir, "code.py")
+	if err := os.WriteFile(path, []byte(initialContent), 0o644); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+
+	input := "*** Begin Patch\n" +
+		"*** Update File: code.py\n" +
+		"@@\n" +
+		" def example():\n" +
+		"-    pass\n" +
+		"+    return 123\n" +
+		"*** End Patch"
+	patch, err := Parse(input)
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+
+	result, err := Apply(patch, tmpDir)
+	if err != nil {
+		t.Fatalf("Apply error: %v", err)
+	}
+	if result.HasErrors() {
+		t.Fatalf("apply errors: %v", result.Errors)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile error: %v", err)
+	}
+	expected := "import re\n\n\ndef example():\n    return 123\n"
+	if string(content) != expected {
+		t.Errorf("indentation corrupted:\nexpected %q\ngot      %q", expected, string(content))
+	}
+}
+
+func TestApplyAbsoluteFilePath(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	absPath := filepath.Join(tmpDir, "abs.txt")
+	if err := os.WriteFile(absPath, []byte("old\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+
+	patch := &Patch{
+		Changes: []FileChange{
+			{
+				Op:   FileOpUpdate,
+				Path: absPath,
+				Hunks: []Hunk{
+					{
+						Deletions: []string{"old"},
+						Additions: []string{"new"},
+					},
+				},
+			},
+		},
+	}
+
+	// Apply against an unrelated baseDir; the absolute path must win.
+	otherDir := t.TempDir()
+	result, err := Apply(patch, otherDir)
+	if err != nil {
+		t.Fatalf("Apply error: %v", err)
+	}
+	if result.HasErrors() {
+		t.Fatalf("apply errors: %v", result.Errors)
+	}
+
+	content, err := os.ReadFile(absPath)
+	if err != nil {
+		t.Fatalf("ReadFile error: %v", err)
+	}
+	if string(content) != "new\n" {
+		t.Errorf("expected %q, got %q", "new\n", string(content))
+	}
+}
+
+func TestApplyInterleavedHunkKeepsPatchOrder(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// A withdraw-style function whose guard must land between the context
+	// lines, mirroring the interleaved hunks real models emit.
+	initialContent := "def withdraw(self, amount):\n" +
+		"    self.balance -= amount\n" +
+		"    return self.balance\n"
+	path := filepath.Join(tmpDir, "accounts.py")
+	if err := os.WriteFile(path, []byte(initialContent), 0o644); err != nil {
+		t.Fatalf("WriteFile error: %v", err)
+	}
+
+	input := "*** Begin Patch\n" +
+		"*** Update File: accounts.py\n" +
+		"@@\n" +
+		" def withdraw(self, amount):\n" +
+		"-    self.balance -= amount\n" +
+		"+    if amount > self.balance:\n" +
+		"+        raise ValueError(\"insufficient funds\")\n" +
+		"+    self.balance -= amount\n" +
+		"     return self.balance\n" +
+		"*** End Patch"
+	patch, err := Parse(input)
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+
+	result, err := Apply(patch, tmpDir)
+	if err != nil {
+		t.Fatalf("Apply error: %v", err)
+	}
+	if result.HasErrors() {
+		t.Fatalf("apply errors: %v", result.Errors)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile error: %v", err)
+	}
+	expected := "def withdraw(self, amount):\n" +
+		"    if amount > self.balance:\n" +
+		"        raise ValueError(\"insufficient funds\")\n" +
+		"    self.balance -= amount\n" +
+		"    return self.balance\n"
+	if string(content) != expected {
+		t.Errorf("interleaved hunk corrupted:\nexpected %q\ngot      %q", expected, string(content))
+	}
+}

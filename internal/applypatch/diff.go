@@ -25,6 +25,12 @@ func FormatPatch(patch *Patch) string {
 			sb.WriteString("*** Update File: " + change.Path + "\n")
 			for _, hunk := range change.Hunks {
 				sb.WriteString("@@\n")
+				if len(hunk.Lines) > 0 {
+					for _, line := range hunk.Lines {
+						sb.WriteString(string(line.Kind) + line.Text + "\n")
+					}
+					continue
+				}
 				for _, line := range hunk.Context {
 					sb.WriteString(" " + line + "\n")
 				}

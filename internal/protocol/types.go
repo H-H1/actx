@@ -268,13 +268,13 @@ type EventMsg struct {
 
 	// Common fields used across multiple event types
 	// 跨多个事件类型使用的公共字段
-	TurnID    TurnId   `json:"turn_id,omitempty"`
-	Message   string   `json:"message,omitempty"`
-	CallID    CallId   `json:"call_id,omitempty"`
-	ToolName  ToolName `json:"tool_name,omitempty"`
+	TurnID   TurnId   `json:"turn_id,omitempty"`
+	Message  string   `json:"message,omitempty"`
+	CallID   CallId   `json:"call_id,omitempty"`
+	ToolName ToolName `json:"tool_name,omitempty"`
 	// Arguments is the raw JSON argument string of a tool call.
 	// Arguments 是工具调用的原始 JSON 参数字符串。
-	Arguments string   `json:"arguments,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
 
 	// ExecCommandBegin / End
 	Command     []string `json:"command,omitempty"`
@@ -429,6 +429,12 @@ func TurnStartedEvent(turnID TurnId) EventMsg {
 // TurnCompleteEvent 创建一个轮次已完成事件。
 func TurnCompleteEvent(turnID TurnId) EventMsg {
 	return EventMsg{Type: EvTurnComplete, TurnID: turnID}
+}
+
+// TurnAbortedEvent creates a turn aborted event.
+// TurnAbortedEvent 创建一个轮次已中止事件。
+func TurnAbortedEvent(turnID TurnId) EventMsg {
+	return EventMsg{Type: EvTurnAborted, TurnID: turnID}
 }
 
 // StreamErrorEvent creates a stream error event.

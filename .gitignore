@@ -10,6 +10,7 @@ __debug_bin*
 *.html
 *.html~
 *.trae
+actx-linux
 
 # Frontend (Electron) — 前端依赖与打包产物
 app/front/node_modules/

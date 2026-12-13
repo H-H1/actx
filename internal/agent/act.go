@@ -303,7 +303,7 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 	// Log the exact wire request body of every model call into the thread
 	// log (see TurnLogger.LogRequestBody).
 	// 把每次模型调用的确切线上请求体记入线程日志（见 TurnLogger.LogRequestBody）。
-	args.ModelClient.SetRequestTrace(session.turnLog.LogRequestBody)	// Link the session into the facade.
+	args.ModelClient.SetRequestTrace(session.turnLog.LogRequestBody) // Link the session into the facade.
 	// 把 session 挂到门面上。
 	ACTX.session = session
 
@@ -458,6 +458,13 @@ func (c *ACTX) submissionLoop(ctx context.Context) {
 							"panic", r, "stack", string(debug.Stack()))
 						c.session.sendEvent(protocol.StreamErrorEvent(
 							"", fmt.Sprintf("internal error: %v", r)))
+						// The normal completion path in handleSubmission never
+						// runs after a panic; headless consumers (exec) block
+						// forever waiting for a terminal event unless one is
+						// emitted here.
+						// panic 之后 handleSubmission 的正常完成路径不会执行；
+						// 无头消费方（exec）会永远阻塞等待终止事件，必须在此补发。
+						c.session.sendEvent(protocol.TurnAbortedEvent(""))
 					}
 				}()
 				c.handleSubmission(ctx, sub)

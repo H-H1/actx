@@ -106,6 +106,14 @@ func Run(ctx context.Context, opts ExecOptions) error {
 			if err := handleEvent(ev, subID, stdout, stderr, opts.JSONOutput); err != nil {
 				return err
 			}
+			// Exec runs a single turn; exit once it finishes. Waiting for the
+			// event channel to close would deadlock: it only closes after
+			// Shutdown, and Shutdown is deferred until this loop returns.
+			// exec 只运行单轮；回合结束即退出。事件通道仅在 Shutdown 之后关闭，
+			// 而 Shutdown 被延迟到本循环返回之后，继续等待会互相死锁。
+			if ev.Msg.Type == protocol.EvTurnComplete || ev.Msg.Type == protocol.EvTurnAborted {
+				return nil
+			}
 		}
 	}
 }
@@ -160,6 +168,26 @@ func handleEvent(ev protocol.Event, subID protocol.SubmissionId, stdout, stderr 
 		}
 		if msg.Output != "" {
 			fmt.Fprint(stderr, msg.Output)
+		}
+
+	case protocol.EvToolCallBegin:
+		if jsonOutput {
+			return writeJSON(stdout, map[string]interface{}{
+				"type":      "tool_begin",
+				"tool":      msg.ToolName,
+				"call_id":   msg.CallID,
+				"arguments": msg.Arguments,
+			})
+		}
+
+	case protocol.EvToolCallEnd:
+		if jsonOutput {
+			return writeJSON(stdout, map[string]interface{}{
+				"type":    "tool_end",
+				"tool":    msg.ToolName,
+				"call_id": msg.CallID,
+				"output":  msg.Message,
+			})
 		}
 
 	case protocol.EvStreamError:
