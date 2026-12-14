@@ -64,6 +64,21 @@ func (t *ApplyPatchTool) Handle(ctx context.Context, inv tools.ToolInvocation) (
 		return nil, tools.NewRespondToModelError(fmt.Sprintf("parse patch: %v", err))
 	}
 
+	// Ask for user approval per the session's approval policy before
+	// touching the filesystem. The callback applies AskForApproval
+	// internally and blocks until the user responds.
+	// 修改文件系统前按会话审批策略请求用户批准；回调内部应用
+	// AskForApproval，并阻塞等待用户响应。
+	if inv.ApprovalCb != nil &&
+		!inv.ApprovalCb(tools.ApprovalRequest{
+			CallID:       inv.CallID,
+			ToolName:     inv.ToolName,
+			PatchContent: args.Input,
+			Cwd:          inv.Cwd,
+		}) {
+		return nil, tools.NewRespondToModelError("user declined to apply this patch")
+	}
+
 	result, err := applypatch.Apply(patch, inv.Cwd)
 	if err != nil {
 		return nil, tools.NewFatalError(fmt.Sprintf("apply patch: %v", err))

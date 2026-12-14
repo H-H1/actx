@@ -127,6 +127,21 @@ func (t *ShellTool) Handle(ctx context.Context, inv tools.ToolInvocation) (tools
 		cwd = inv.Cwd
 	}
 
+	// Ask for user approval per the session's approval policy before
+	// executing. The callback applies AskForApproval internally (never /
+	// on-failure auto-approve) and blocks until the user responds.
+	// 执行前按会话审批策略请求用户批准；回调内部应用 AskForApproval
+	// （never / on-failure 自动批准），并阻塞等待用户响应。
+	if inv.ApprovalCb != nil &&
+		!inv.ApprovalCb(tools.ApprovalRequest{
+			CallID:   inv.CallID,
+			ToolName: inv.ToolName,
+			Command:  args.Command,
+			Cwd:      cwd,
+		}) {
+		return nil, tools.NewRespondToModelError("user declined to run this command")
+	}
+
 	// Check writable roots - if cwd is outside workspace and writable roots, block.
 	// 检查可写根目录 - 如果 cwd 在工作区和可写根目录之外，则阻止。
 	if len(inv.WritableRoots) > 0 {

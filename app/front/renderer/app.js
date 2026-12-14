@@ -170,12 +170,13 @@ const state = {
 };
 
 /* ---------------- token 用量圆环 ----------------
-   满圈 300K：每轮 turn/tokenCount 通知带来的 inputTokens 即当前
+   满圈 1M：每轮 turn/tokenCount 通知带来的 inputTokens 即当前
    上下文规模（Responses API 每轮 input 都含全部历史），output 累计。 */
-const TOKEN_RING_MAX = 300000;
+const TOKEN_RING_MAX = 1000000;
 const TOKEN_RING_C = 2 * Math.PI * 15.5;
 
 function formatTokenCount(n) {
+  if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
   if (n >= 1000) return (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'K';
   return String(n);
 }
@@ -191,7 +192,7 @@ function updateTokenRing() {
   fg.style.strokeDashoffset = TOKEN_RING_C * (1 - ratio);
   ring.classList.toggle('warn', ratio >= 0.85);
   $('token-ring-text').textContent = formatTokenCount(input);
-  ring.title = '上下文用量 ' + input.toLocaleString() + ' / 300K tokens'
+  ring.title = '上下文用量 ' + input.toLocaleString() + ' / 1M tokens'
     + '（输出累计 ' + state.tokens.output.toLocaleString() + '）';
 }
 
@@ -212,7 +213,8 @@ function applyTheme(mode) {
   if (mode === 'system') delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = mode;
   localStorage.setItem(THEME_KEY, mode);
-  $('menu-theme').textContent = '切换主题（' + THEME_LABEL[mode] + '）';
+  applyAccent(currentAccent()); // 主题色的明/暗两套值随明暗模式联动
+  $('menu-theme').textContent = '切换明暗模式（' + THEME_LABEL[mode] + '）';
 }
 
 function cycleTheme() {
@@ -469,24 +471,33 @@ function bindMessagesDelegation() {
 
 /* ---------------- approval cards ---------------- */
 
+// 审批卡片的分层区块：label 为小标签，text 为该层内容；
+// 超长内容（如 diff）限高滚动，不与其它层挤在一起。
+function apSec(name, label, text, clamp) {
+  return '<div class="ap-sec" data-sec="' + name + '">' +
+    '<span class="ap-label">' + esc(label) + '</span>' +
+    '<pre class="ap-pre' + (clamp ? ' ap-clamp' : '') + '">' + esc(text) + '</pre>' +
+    '</div>';
+}
+
 function showApprovalCard(msg) {
   const p = msg.params || {};
   const isPatch = msg.method === 'applyPatchApproval';
   const el = document.createElement('div');
   el.className = 'msg card approval-card';
-  let body = '';
+  let sections = '';
   if (isPatch) {
     const entries = Object.entries(p.fileChanges || {});
     const listing = entries.map(([fp, c]) => (c && c.changeKind === 'remove' ? '删除 ' : '新增 ') + fp).join('\n');
-    const diffs = entries.map(([, c]) => (c && c.diff) || '').join('\n').slice(0, 2000);
-    body = '<pre class="card-cmd">' + esc(listing || '(无文件)') + '</pre>' +
-      '<pre class="card-output">' + esc(diffs) + '</pre>';
+    const diffs = entries.map(([, c]) => (c && c.diff) || '').join('\n');
+    sections = apSec('files', '变更文件', listing || '(无文件)', false) +
+      (diffs ? apSec('diff', '差异内容', diffs, true) : '');
   } else {
-    body = '<pre class="card-cmd">' + esc((p.command || []).join(' ')) + '</pre>' +
-      (p.cwd ? '<div class="card-meta">' + esc(p.cwd) + '</div>' : '');
+    sections = apSec('cmd', '命令', (p.command || []).join(' '), false) +
+      (p.cwd ? apSec('cwd', '工作目录', p.cwd, false) : '');
   }
   el.innerHTML = '<div class="card-head"><span class="card-title"></span><span class="chip pending">待审批</span></div>' +
-    body + '<div class="approval-actions"><button class="btn-accept">允许</button><button class="btn-decline">拒绝</button></div>';
+    sections + '<div class="approval-actions"><button class="btn-accept">允许</button><button class="btn-decline">拒绝</button></div>';
   el.querySelector('.card-title').textContent = isPatch ? '补丁应用审批' : '命令执行审批';
   $('messages').appendChild(el);
   scrollBottom();
@@ -750,8 +761,11 @@ function toggleModelPanel(force) {
   panel.style.left = '0';
   requestAnimationFrame(() => {
     const pw = panel.offsetWidth, ph = panel.offsetHeight;
-    panel.style.top = Math.max(8, btn.top - ph - 8) + 'px';
-    panel.style.left = Math.min(btn.right - pw, window.innerWidth - pw - 8) + 'px';
+    // gBCR 返回视觉（缩放后）坐标，style.left/top 是布局坐标；
+    // 字体大小 zoom ≠ 100% 时需除以 zoom 换算，否则弹层会跑出窗口右缘。
+    const z = parseFloat(document.documentElement.style.zoom) || 1;
+    panel.style.top = Math.max(8, btn.top / z - ph - 8) + 'px';
+    panel.style.left = Math.max(8, Math.min(btn.right / z - pw, window.innerWidth - pw - 8)) + 'px';
     panel.style.visibility = 'visible';
   });
 }
@@ -841,7 +855,7 @@ function selectProvider(p) {
   $('mp-summary').value = p.reasoningSummary || '';
   $('mp-instructions').value = p.baseInstructions || '';
   $('mp-websearch').checked = !!p.toolsWebSearch;
-  // 上下文窗口滑块：20K–100K、步进 10K，默认停在 30K 档。已存值在
+  // 上下文窗口滑块：200K–1M、步进 100K，默认停在 300K 档。已存值在
   // 范围内则勾选自定义并定位到最近档位；否则保持"使用模型默认"。
   const ctxCustom = $('mp-ctxwin-custom');
   const ctxRange = $('mp-ctxwin');
@@ -849,12 +863,12 @@ function selectProvider(p) {
   if (saved > 0) {
     ctxCustom.checked = true;
     ctxRange.disabled = false;
-    ctxRange.value = Math.min(Math.max(saved, 20000), 100000);
+    ctxRange.value = Math.min(Math.max(saved, 200000), 1000000);
     updateCtxWinLabel();
   } else {
     ctxCustom.checked = false;
     ctxRange.disabled = true;
-    ctxRange.value = 30000;
+    ctxRange.value = 300000;
     $('mp-ctxwin-label').textContent = '使用模型默认';
   }
   if (p.console) $('mp-key').placeholder = '粘贴 API Key（' + p.console + ' 获取）';
@@ -1059,7 +1073,7 @@ function bindModelUI() {
 // 上下文窗口滑块的档位文案，例如 "30K（30,000 tokens）"。
 function updateCtxWinLabel() {
   const v = parseInt($('mp-ctxwin').value, 10);
-  if (v > 0) $('mp-ctxwin-label').textContent = (v / 1000) + 'K（' + v.toLocaleString() + ' tokens）';
+  if (v > 0) $('mp-ctxwin-label').textContent = formatTokenCount(v) + '（' + v.toLocaleString() + ' tokens）';
 }
 
 /* ---------------- UI bindings ---------------- */
@@ -1559,19 +1573,99 @@ function toggleHelp(show) {
   $('help-panel').classList.toggle('hidden', !show);
 }
 
-/* ---------------- settings panel (theme cards) ---------------- */
+/* ---------------- settings panel（一级菜单 + 二级子面板） ----------------
+   左侧一级菜单：账号信息（个人资料）、个性化（外观）；悬停或点击切换
+   右侧二级子面板。外观含 语言 / 明暗模式 / 主题（强调色）/ 字体。 */
+const PROFILE_KEY = 'actx.profile.name';
+const LANG_KEY = 'actx.lang';
+const FONT_KEY = 'actx.font';
+const ACCENT_KEY = 'actx.accent';
+// 主题（强调色）色板：dark / light 各一组 [accent, accent-2]。
+const ACCENTS = {
+  amber:  { label: '琥珀橙', dark: ['#ffa15e', '#ffc76a'], light: ['#c2410c', '#9a3412'] },
+  jade:   { label: '苍翠',   dark: ['#5fbf87', '#8fd9b0'], light: ['#2f7d52', '#1f5c3a'] },
+  violet: { label: '绛紫',   dark: ['#a78bfa', '#c4b0fd'], light: ['#6d28d9', '#4c1d95'] },
+  azure:  { label: '天青',   dark: ['#60a5fa', '#93c5fd'], light: ['#1d4ed8', '#1e3a8a'] },
+};
 
-function refreshThemeCards() {
-  const cur = currentTheme();
-  document.querySelectorAll('.theme-card').forEach((card) => {
-    card.classList.toggle('current', card.dataset.themeChoice === cur);
-  });
+function currentAccent() { return localStorage.getItem(ACCENT_KEY) || 'amber'; }
+
+// 把主题（强调色）写成根元素内联变量，优先级高于明暗模式的 CSS 调色板。
+function applyAccent(name) {
+  const a = ACCENTS[name];
+  const root = document.documentElement;
+  if (!a) { root.style.removeProperty('--accent'); root.style.removeProperty('--accent-2'); return; }
+  const light = root.dataset.theme === 'light' ||
+    (root.dataset.theme !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches);
+  const [accent, accent2] = light ? a.light : a.dark;
+  root.style.setProperty('--accent', accent);
+  root.style.setProperty('--accent-2', accent2);
+}
+
+// 字体偏好：default 恢复默认，serif/mono 走 <html data-font> 的 CSS 覆盖。
+function applyFont(mode) {
+  if (mode === 'serif' || mode === 'mono') document.documentElement.dataset.font = mode;
+  else delete document.documentElement.dataset.font;
+  localStorage.setItem(FONT_KEY, mode === 'serif' || mode === 'mono' ? mode : 'default');
+}
+
+// 字体大小：界面字号多为固定 px，用根元素整体缩放实现最一致。
+// 以百分比数字（80–150）表示，100 为标准。
+const FONT_SIZE_KEY = 'actx.fontsize';
+
+function clampFontSize(v) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return 100;
+  return Math.min(150, Math.max(80, n));
+}
+
+function applyFontSize(pct) {
+  const v = clampFontSize(pct);
+  document.documentElement.style.zoom = v === 100 ? '' : String(v / 100);
+  // 同步给 CSS 变量，供弹窗等固定尺寸元素换算（见 styles.css .modal）。
+  document.documentElement.style.setProperty('--zoom', String(v / 100));
+  localStorage.setItem(FONT_SIZE_KEY, String(v));
+  return v;
+}
+
+// 个人资料名字：更新侧栏账号区（空值回退默认）。
+function applyProfileName(name) {
+  const n = (name || '').trim();
+  $('user-name').textContent = n || 'hyzcreate';
+  $('user-avatar').textContent = (n || 'H').charAt(0).toUpperCase();
+}
+
+// 应用启动时恢复所有外观/资料偏好。
+function initAppearancePrefs() {
+  applyAccent(currentAccent());
+  applyFont(localStorage.getItem(FONT_KEY) || 'default');
+  applyFontSize(localStorage.getItem(FONT_SIZE_KEY) || '100');
+  applyProfileName(localStorage.getItem(PROFILE_KEY) || '');
+  // 跟随系统时 OS 深浅切换不会触发 JS，这里监听并联动主题色。
+  matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => applyAccent(currentAccent()));
+}
+
+function switchSettingsSec(name) {
+  document.querySelectorAll('.settings-nav-item').forEach((b) => b.classList.toggle('active', b.dataset.setSec === name));
+  document.querySelectorAll('.settings-sec').forEach((s) => s.classList.toggle('hidden', s.dataset.sec !== name));
+}
+
+function syncSettingsUI() {
+  const mode = currentTheme();
+  document.querySelectorAll('#mode-seg button').forEach((b) => b.classList.toggle('current', b.dataset.mode === mode));
+  const acc = currentAccent();
+  document.querySelectorAll('#accent-dots button').forEach((b) => b.classList.toggle('current', b.dataset.accent === acc));
+  $('set-lang').value = localStorage.getItem(LANG_KEY) || 'zh-CN';
+  $('set-font').value = localStorage.getItem(FONT_KEY) || 'default';
+  $('set-fontsize').value = localStorage.getItem(FONT_SIZE_KEY) || '100';
 }
 
 function openSettings() {
   $('plugin-placeholder').classList.add('hidden');
   $('settings-panel').classList.remove('hidden');
-  refreshThemeCards();
+  $('profile-name').value = localStorage.getItem(PROFILE_KEY) || '';
+  switchSettingsSec('profile');
+  syncSettingsUI();
 }
 
 function closeSettings() {
@@ -1583,12 +1677,56 @@ function bindSettings() {
     if ($('settings-panel').classList.contains('hidden')) openSettings();
     else closeSettings();
   });
-  document.querySelectorAll('.theme-card').forEach((card) => {
-    card.addEventListener('click', () => {
-      applyTheme(card.dataset.themeChoice);
-      refreshThemeCards();
-      toast('主题：' + THEME_LABEL[card.dataset.themeChoice]);
+  $('settings-close').addEventListener('click', closeSettings);
+  // 点击面板外的遮罩区域也可关闭。
+  $('settings-panel').addEventListener('click', (e) => {
+    if (e.target === $('settings-panel')) closeSettings();
+  });
+  // 一级菜单：点击或悬停都切换右侧二级子面板。
+  document.querySelectorAll('.settings-nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => switchSettingsSec(btn.dataset.setSec));
+    btn.addEventListener('mouseenter', () => switchSettingsSec(btn.dataset.setSec));
+  });
+  // 个人资料：修改名字。
+  $('profile-save').addEventListener('click', () => {
+    const name = $('profile-name').value.trim();
+    if (name) localStorage.setItem(PROFILE_KEY, name);
+    else localStorage.removeItem(PROFILE_KEY);
+    applyProfileName(name);
+    toast(name ? '已更新名字' : '已恢复默认名字');
+  });
+  // 明暗模式：复用现有主题机制（system/dark/light）。
+  document.querySelectorAll('#mode-seg button').forEach((b) => {
+    b.addEventListener('click', () => {
+      applyTheme(b.dataset.mode);
+      syncSettingsUI();
+      toast('明暗模式：' + THEME_LABEL[b.dataset.mode]);
     });
+  });
+  // 主题（强调色）。
+  document.querySelectorAll('#accent-dots button').forEach((b) => {
+    b.addEventListener('click', () => {
+      localStorage.setItem(ACCENT_KEY, b.dataset.accent);
+      applyAccent(b.dataset.accent);
+      syncSettingsUI();
+      toast('主题：' + ACCENTS[b.dataset.accent].label);
+    });
+  });
+  // 语言：先记录偏好，界面翻译后续接入。
+  $('set-lang').addEventListener('change', () => {
+    localStorage.setItem(LANG_KEY, $('set-lang').value);
+    toast('语言偏好已保存');
+  });
+  // 字体。
+  $('set-font').addEventListener('change', () => {
+    applyFont($('set-font').value);
+    toast('字体已更新');
+  });
+  // 字体大小：数字百分比（80–150）。
+  $('set-fontsize').addEventListener('change', () => {
+    const v = applyFontSize($('set-fontsize').value);
+    $('set-fontsize').value = v;
+    toast('字体大小：' + v + '%');
   });
 }
 
@@ -1621,6 +1759,7 @@ async function init() {
   bindComposer();
   bindHelp();
   bindSettings();
+  initAppearancePrefs();
   bindModelUI();
   bindMessagesDelegation(); // 工具卡片折叠/展开用事件委托，innerHTML 恢复后仍有效
   actx.rpc.onNotification(handleNotification);

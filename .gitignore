@@ -11,7 +11,9 @@ __debug_bin*
 *.html~
 *.trae
 actx-linux
-
+.actx/
+.trae-html-share-packages/
+.vscode/
 # Frontend (Electron) — 前端依赖与打包产物
 app/front/node_modules/
 app/front/dist/

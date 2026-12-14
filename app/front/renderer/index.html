@@ -32,7 +32,7 @@
         <button class="tb-menu-label">视图</button>
         <div class="tb-dropdown">
           <div class="tb-item" data-act="reload">重新加载界面</div>
-          <div class="tb-item" data-act="theme" id="menu-theme">切换主题（跟随系统）</div>
+          <div class="tb-item" data-act="theme" id="menu-theme">切换明暗模式（跟随系统）</div>
         </div>
       </div>
       <div class="tb-menu">
@@ -124,8 +124,8 @@
     </section>
 
     <div class="side-user">
-      <div class="avatar">H</div>
-      <div class="name">hyzcreate</div>
+      <div class="avatar" id="user-avatar">H</div>
+      <div class="name" id="user-name">hyzcreate</div>
       <button class="gear" id="btn-settings" title="设置">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
       </button>
@@ -145,34 +145,85 @@
       </div>
     </div>
 
-    <!-- ============ 设置面板 ============ -->
+    <!-- ============ 设置面板：左侧一级菜单 + 右侧二级子面板 ============ -->
     <div id="settings-panel" class="hidden">
-      <div class="settings-inner">
-        <div class="hero-logo">⚙</div>
-        <h2>设置</h2>
-
-        <section class="settings-group">
-          <h3>外观</h3>
-          <div class="theme-cards">
-            <button class="theme-card" data-theme-choice="system">
-              <span class="theme-preview theme-preview-system"></span>
-              <span class="theme-name">跟随系统</span>
-              <span class="theme-desc">自动随 Windows 深浅色切换</span>
-            </button>
-            <button class="theme-card" data-theme-choice="dark">
-              <span class="theme-preview theme-preview-dark"></span>
-              <span class="theme-name">高压黑</span>
-              <span class="theme-desc">深邃炭黑 · 高对比</span>
-            </button>
-            <button class="theme-card" data-theme-choice="light">
-              <span class="theme-preview theme-preview-light"></span>
-              <span class="theme-name">高雅白</span>
-              <span class="theme-desc">暖象牙白 · 柔和对比</span>
-            </button>
+      <div class="settings-shell">
+        <button class="settings-close" id="settings-close" title="关闭设置">✕</button>
+        <aside class="settings-nav">
+          <h2>设置</h2>
+          <div class="settings-nav-group">
+            <span class="settings-nav-label">账号信息</span>
+            <button class="settings-nav-item active" data-set-sec="profile">个人资料</button>
           </div>
-        </section>
+          <div class="settings-nav-group">
+            <span class="settings-nav-label">个性化</span>
+            <button class="settings-nav-item" data-set-sec="appearance">外观</button>
+          </div>
+        </aside>
 
-        <p class="settings-note">更多设置项开发中</p>
+        <div class="settings-body">
+          <!-- 二级面板：个人资料（目前仅支持修改名字） -->
+          <section class="settings-sec" data-sec="profile">
+            <h3>个人资料</h3>
+            <div class="settings-row">
+              <label class="settings-row-label" for="profile-name">名字</label>
+              <input id="profile-name" class="settings-input" type="text" maxlength="24" placeholder="输入显示名称">
+            </div>
+            <p class="settings-hint">名字显示在左下角账号区域，头像取名字首字母。</p>
+            <div class="settings-actions">
+              <button id="profile-save" class="settings-btn">保存</button>
+            </div>
+          </section>
+
+          <!-- 二级面板：外观（语言 / 明暗模式 / 主题 / 字体） -->
+          <section class="settings-sec hidden" data-sec="appearance">
+            <h3>外观</h3>
+
+            <div class="settings-row">
+              <label class="settings-row-label" for="set-lang">语言</label>
+              <select id="set-lang" class="settings-input">
+                <option value="zh-CN" selected>简体中文</option>
+                <option value="en-US">English</option>
+              </select>
+            </div>
+
+            <div class="settings-row">
+              <span class="settings-row-label">明暗模式</span>
+              <div class="seg" id="mode-seg">
+                <button type="button" data-mode="system">跟随系统</button>
+                <button type="button" data-mode="dark">高压黑</button>
+                <button type="button" data-mode="light">高雅白</button>
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <span class="settings-row-label">主题</span>
+              <div class="accent-dots" id="accent-dots">
+                <button type="button" data-accent="amber" title="琥珀橙（默认）"></button>
+                <button type="button" data-accent="jade" title="苍翠"></button>
+                <button type="button" data-accent="violet" title="绛紫"></button>
+                <button type="button" data-accent="azure" title="天青"></button>
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <label class="settings-row-label" for="set-font">字体</label>
+              <select id="set-font" class="settings-input">
+                <option value="default" selected>系统默认</option>
+                <option value="serif">衬线（宋体）</option>
+                <option value="mono">等宽</option>
+              </select>
+            </div>
+
+            <div class="settings-row">
+              <label class="settings-row-label" for="set-fontsize">字体大小</label>
+              <div class="settings-num">
+                <input id="set-fontsize" class="settings-input settings-num-input" type="number" min="80" max="150" step="5" value="100">
+                <span class="settings-num-unit">%</span>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
 
@@ -334,10 +385,10 @@
       <label class="modal-check"><input id="mp-websearch" type="checkbox" /> 启用 web_search 工具</label>
       <div class="mp-field mp-span">
         <label class="modal-label">上下文窗口 token<span id="mp-ctxwin-label" class="ctxwin-value">使用模型默认</span></label>
-        <input id="mp-ctxwin" class="ctxwin-range" type="range" min="20000" max="100000" step="10000" value="30000" disabled />
+        <input id="mp-ctxwin" class="ctxwin-range" type="range" min="200000" max="1000000" step="100000" value="300000" disabled />
         <div class="ctxwin-ticks">
-          <span>20K</span><span>30K</span><span>40K</span><span>50K</span><span>60K</span>
-          <span>70K</span><span>80K</span><span>90K</span><span>100K</span>
+          <span>200K</span><span>300K</span><span>400K</span><span>500K</span><span>600K</span>
+          <span>700K</span><span>800K</span><span>900K</span><span>1M</span>
         </div>
         <label class="modal-check"><input id="mp-ctxwin-custom" type="checkbox" /> 自定义上下文窗口（不勾选则使用模型默认）</label>
       </div>
