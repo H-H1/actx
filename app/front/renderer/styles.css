@@ -166,8 +166,8 @@ select, textarea { font-family: inherit; color: var(--text); }
 .qa-btn svg { width: 15px; height: 15px; color: var(--accent); }
 /* 眉题：小型大写字距 + 前置短线 */
 .side-title {
-  display: flex; align-items: center; gap: var(--sp-2); font-size: 10px; color: var(--muted);
-  letter-spacing: .18em; text-transform: uppercase; margin-bottom: var(--sp-2);
+  display: flex; align-items: center; gap: var(--sp-2); font-size: 12px; font-weight: 600; color: var(--text);
+  letter-spacing: .12em; margin-bottom: var(--sp-2);
 }
 .side-title::before { content: ""; width: 14px; height: 1px; background: var(--border-strong); }
 .side-add {
@@ -176,20 +176,22 @@ select, textarea { font-family: inherit; color: var(--text); }
   display: flex; align-items: center; justify-content: center; padding: 0;
 }
 .side-add:hover { background: var(--panel-2); color: var(--accent); }
-/* 工作区与最近：卡片式列表容器 + 条目样式（整体换新）
-   列表各自独立滚动：工作区列表限高 32vh；最近列表弹性占据剩余空间。
-   flex 子项需 min-height: 0 才允许收缩触发滚动。 */
+/* 工作区与最近：轻量无边框列表 + 条目样式
+   列表各自独立滚动：工作区列表限高约 6 个条目（超出即滚动，不挤压下方）；
+   最近列表弹性占据剩余空间。flex 子项需 min-height: 0 才允许收缩触发滚动。 */
 #sidebar > section { display: flex; flex-direction: column; min-height: 0; }
 #sidebar > section.grow { flex: 0 0 auto; }
 #sidebar > section:nth-of-type(2) { flex: 1 1 0; } /* 「最近」section 占据剩余高度 */
 #workspace-list, #recent-list {
-  list-style: none; min-height: 0; overflow-y: auto; scrollbar-width: thin;
+  list-style: none; min-height: 0; overflow-y: auto;
+  /* 注意：这里不能设 scrollbar-width/-color，否则 ::-webkit-scrollbar 自定义滚动条整体失效 */
   overscroll-behavior: contain; /* 滚到边界不外传 */
   display: flex; flex-direction: column; gap: var(--sp-0);
-  padding: var(--sp-1); background: transparent;
-  border: 1px solid var(--border); border-radius: 10px;
+  padding: var(--sp-1); background: transparent; /* 无边框容器：列表就是一块轻量内容 */
 }
-#workspace-list { flex: 0 1 auto; max-height: 32vh; }
+/* min() 取 32vh 与 140px（≈5-6 条目）中较小者：条目超出即出滚动条，
+   避免条目恰好塞进 32vh 时列表不滚、把「最近」挤下去。 */
+#workspace-list { flex: 0 1 auto; max-height: min(32vh, 140px); }
 #recent-list { flex: 0 1 auto; }
 #workspace-list li, #recent-list li {
   padding: var(--sp-2) var(--sp-3); border-radius: 7px; color: var(--muted); font-size: 13px; cursor: pointer;
@@ -204,21 +206,27 @@ select, textarea { font-family: inherit; color: var(--text); }
   background: var(--panel-2); color: var(--text);
   border-color: var(--border); box-shadow: inset 3px 0 0 var(--accent);
 }
-/* 空列表不显示容器边框 */
+/* 空列表不占位 */
 #recent-list:empty { display: none; }
+#workspace-list:empty { display: none; }
 #workspace-list .ws-item-name, #recent-list .ws-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* 最近列表：工作区会话的来源标签 */
 #recent-list .recent-ws { flex: none; font-size: 10px; color: var(--accent); opacity: .85; }
 /* 最近列表：置顶条目标记 */
 #recent-list .recent-pin { flex: none; font-size: 10px; color: var(--muted); opacity: .9; }
 #recent-list li:hover .ws-dots { display: inline-flex; }
-/* 细滚动条：列表滚动区域用窄条，避免默认滚动条过于笨重 */
-#workspace-list::-webkit-scrollbar, #recent-list::-webkit-scrollbar { width: 5px; }
+/* 悬浮式细滚动条：平时隐藏，悬停列表（使用中）才浮现滑块，更轻量高级 */
+#workspace-list::-webkit-scrollbar, #recent-list::-webkit-scrollbar { width: 6px; }
 #workspace-list::-webkit-scrollbar-track, #recent-list::-webkit-scrollbar-track { background: transparent; }
 #workspace-list::-webkit-scrollbar-thumb, #recent-list::-webkit-scrollbar-thumb {
-  background: var(--border); border-radius: 3px;
+  background: transparent; border-radius: 3px; transition: background .2s;
 }
-#workspace-list::-webkit-scrollbar-thumb:hover, #recent-list::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
+#workspace-list:hover::-webkit-scrollbar-thumb, #recent-list:hover::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+}
+#workspace-list::-webkit-scrollbar-thumb:hover, #recent-list::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
 /* 条目右侧的三点按钮：默认隐藏，悬停条目时出现（工作区 + 最近任务共用） */
 .ws-dots {
   flex: none; width: 18px; height: 18px; border-radius: 5px; border: none; background: transparent;
@@ -625,7 +633,9 @@ img.hero-logo {
   word-break: break-all;
 }
 
-/* ---------- token 用量圆环 ---------- */
+/* ---------- token 用量圆环 ----------
+   viewBox 提高到 72 并以 30px 显示：曲线采样更密，缩放后边缘更圆润；
+   圆头线帽 + 缓动动画让进度弧平滑生长。 */
 .token-ring {
   position: relative; width: 30px; height: 30px; flex: none;
   display: flex; align-items: center; justify-content: center;
@@ -633,10 +643,10 @@ img.hero-logo {
 }
 .token-ring svg { width: 30px; height: 30px; transform: rotate(-90deg); }
 .token-ring-bg, .token-ring-fg {
-  fill: none; stroke-width: 3; stroke-linecap: round; cx: 18px; cy: 18px; r: 15.5px;
+  fill: none; stroke-width: 5.5; stroke-linecap: round;
 }
 .token-ring-bg { stroke: var(--border); }
-.token-ring-fg { stroke: var(--accent); transition: stroke-dashoffset .5s ease, stroke .3s; }
+.token-ring-fg { stroke: var(--accent); transition: stroke-dashoffset .6s cubic-bezier(.34, .08, .24, .96), stroke .3s; }
 .token-ring.warn .token-ring-fg { stroke: var(--danger-text, #e5484d); }
 #token-ring-text {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;

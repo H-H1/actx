@@ -1,4 +1,4 @@
-﻿package applypatch
+package applypatch
 
 import (
 	"os"

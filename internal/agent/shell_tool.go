@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -112,19 +113,53 @@ func (t *ShellTool) Handle(ctx context.Context, inv tools.ToolInvocation) (tools
 	// 同时避免 $ 变量被外层 shell 双重解析。
 	args.Command = stripNestedPowerShell(args.Command)
 
+	// Analyze the command once: write detection, network usage, write targets.
+	// 一次性分析命令：写检测、网络使用、写目标。
+	analysis := analyzeCommand(args.Command)
+
 	// Enforce sandbox policy.
 	// 强制执行沙箱策略。
-	if inv.SandboxPolicy == config.SandboxReadOnly {
-		// In read-only mode, block write commands.
-		// 在只读模式下，阻止写命令。
-		if isWriteCommand(args.Command) {
-			return nil, tools.NewFatalError("command blocked by read-only sandbox policy")
-		}
+	if inv.SandboxPolicy == config.SandboxReadOnly && analysis.writes {
+		return nil, tools.NewFatalError("command blocked by read-only sandbox policy")
+	}
+
+	// Network is disabled for every policy except danger-full-access.
+	// 除 danger-full-access 外，所有策略都禁用网络。
+	if inv.SandboxPolicy != config.SandboxDangerFullAccess && analysis.network {
+		return nil, tools.NewFatalError("command blocked: network access is disabled by sandbox policy")
 	}
 
 	cwd := args.Cwd
 	if cwd == "" {
 		cwd = inv.Cwd
+	}
+
+	// In workspace-write mode the command's cwd and every write target must
+	// resolve inside the writable roots.
+	// 在 workspace-write 模式下，命令的 cwd 和每个写目标都必须落在可写根目录内。
+	if inv.SandboxPolicy == config.SandboxWorkspaceWrite && len(inv.WritableRoots) > 0 {
+		if !pathWithinRoots(cwd, inv.WritableRoots) {
+			return nil, tools.NewFatalError(fmt.Sprintf("command blocked: cwd %s is outside writable roots", cwd))
+		}
+		if analysis.writes {
+			var outside []string
+			for _, target := range analysis.targets {
+				resolved := resolveWriteTarget(target, cwd)
+				if !pathWithinRoots(resolved, inv.WritableRoots) {
+					outside = append(outside, resolved)
+				}
+			}
+			if len(outside) > 0 {
+				return nil, tools.NewFatalError(fmt.Sprintf(
+					"command blocked: write target(s) %s outside writable roots %v",
+					strings.Join(outside, ", "), inv.WritableRoots))
+			}
+			if analysis.unresolved {
+				return nil, tools.NewFatalError(
+					"command blocked: cannot verify write target is inside writable roots " +
+						"(variable or dynamic path). Use explicit literal paths under the workspace.")
+			}
+		}
 	}
 
 	// Ask for user approval per the session's approval policy before
@@ -140,21 +175,6 @@ func (t *ShellTool) Handle(ctx context.Context, inv tools.ToolInvocation) (tools
 			Cwd:      cwd,
 		}) {
 		return nil, tools.NewRespondToModelError("user declined to run this command")
-	}
-
-	// Check writable roots - if cwd is outside workspace and writable roots, block.
-	// 检查可写根目录 - 如果 cwd 在工作区和可写根目录之外，则阻止。
-	if len(inv.WritableRoots) > 0 {
-		allowed := false
-		for _, root := range inv.WritableRoots {
-			if strings.HasPrefix(cwd, root) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed && inv.SandboxPolicy == config.SandboxWorkspaceWrite {
-			return nil, tools.NewFatalError(fmt.Sprintf("command blocked: cwd %s is outside writable roots", cwd))
-		}
 	}
 
 	// Determine the shell and command to run.
@@ -444,11 +464,13 @@ func truncateOutput(s string, maxLen int) string {
 	return s[:half] + "\n... [truncated] ...\n" + s[len(s)-half:]
 }
 
-// writeCommands is the set of command names that are known to write to or
-// modify the filesystem. It is used by isWriteCommand to enforce the
-// read-only sandbox policy.
+// writeCommands is the set of command names that write to or modify the
+// filesystem. It is used by analyzeCommand to enforce the read-only sandbox
+// policy. Names are lowercase program basenames (path, drive letter, and
+// .exe/.cmd/.bat suffixes stripped).
 // writeCommands 是已知会写入或修改文件系统的命令名称集合。
-// 它被 isWriteCommand 用于强制执行只读沙箱策略。
+// analyzeCommand 用它强制执行只读沙箱策略。名称为小写的程序 basename
+// （去除路径、盘符和 .exe/.cmd/.bat 后缀）。
 var writeCommands = map[string]bool{
 	// POSIX write/mutate commands.
 	"rm":       true,
@@ -481,56 +503,449 @@ var writeCommands = map[string]bool{
 	"fsutil":   true,
 	"format":   true,
 	"diskpart": true,
+	// Registry / environment mutations leave the workspace by definition.
+	// 注册表/环境变量修改天然在工作区之外。
+	"reg":  true,
+	"regedit": true,
+	"setx": true,
 	// PowerShell cmdlets that write.
-	"set-content":   true,
-	"out-file":      true,
-	"add-content":   true,
-	"clear-content": true,
-	"remove-item":   true,
-	"new-item":      true,
-	"copy-item":     true,
-	"move-item":     true,
-	"rename-item":   true,
-	"write-host":    true,
-	"write-output":  true,
+	"set-content":     true,
+	"out-file":        true,
+	"add-content":     true,
+	"clear-content":   true,
+	"remove-item":     true,
+	"new-item":        true,
+	"copy-item":       true,
+	"move-item":       true,
+	"rename-item":     true,
+	"export-csv":      true,
+	"export-clixml":   true,
+	"export-formatdata": true,
+	"set-acl":         true,
 }
 
-// isWriteCommand returns true when the given command is likely to write to or
-// modify the filesystem. It inspects the program name and the joined command
-// string for shell redirection operators. This is a best-effort heuristic used
-// to enforce the read-only sandbox policy.
-// isWriteCommand 在给定命令可能写入或修改文件系统时返回 true。
-// 它检查程序名称以及连接后的命令字符串中是否包含 shell 重定向操作符。
-// 这是用于强制执行只读沙箱策略的尽力而为的启发式判断。
+// networkCommands is the set of command names whose primary purpose is
+// network access. It is a best-effort heuristic: dedicated tools are caught,
+// but generic programs (git, go, npm...) that also use the network are not.
+// networkCommands 是主要用途为网络访问的命令名称集合。这是尽力而为的
+// 启发式：专用工具会被拦截，但同样会联网的通用程序（git、go、npm...）不会。
+var networkCommands = map[string]bool{
+	"curl":               true,
+	"wget":               true,
+	"iwr":                true,
+	"irm":                true,
+	"invoke-webrequest":  true,
+	"invoke-restmethod":  true,
+	"start-bitstransfer": true,
+	"bitsadmin":          true,
+	"ftp":                true,
+	"tftp":               true,
+	"scp":                true,
+	"sftp":               true,
+	"ssh":                true,
+	"plink":              true,
+	"pscp":               true,
+	"nc":                 true,
+	"ncat":               true,
+	"netcat":             true,
+	"telnet":             true,
+}
+
+// networkMarkers are substrings that indicate network access anywhere in a
+// token (e.g. `(New-Object System.Net.WebClient).DownloadFile(...)`).
+// networkMarkers 是标记 token 中存在网络访问的子串
+// （如 `(New-Object System.Net.WebClient).DownloadFile(...)`）。
+var networkMarkers = []string{
+	"webclient",
+	"downloadfile",
+	"downloadstring",
+	"uploadfile",
+	"uploadstring",
+	"httpwebrequest",
+	"system.net.sockets",
+}
+
+// dynamicExecCommands run their arguments as code, so no static analysis can
+// vouch for them. They are treated as writes (fail closed).
+// dynamicExecCommands 会把参数当代码执行，静态分析无法为它们背书。
+// 按写命令处理（fail closed）。
+var dynamicExecCommands = map[string]bool{
+	"iex":                true,
+	"invoke-expression":  true,
+}
+
+// commandAnalysis is the sandbox-relevant summary of a shell command.
+// commandAnalysis 是 shell 命令中与沙箱相关的分析摘要。
+type commandAnalysis struct {
+	// writes is true when the command likely writes to the filesystem or
+	// executes dynamic code.
+	// 命令可能写入文件系统或执行动态代码时为 true。
+	writes bool
+
+	// network is true when the command likely performs network access.
+	// 命令可能进行网络访问时为 true。
+	network bool
+
+	// targets lists path-like write targets extracted from write statements.
+	// targets 列出从写语句中提取的类路径写目标。
+	targets []string
+
+	// unresolved is true when a write was detected but its target cannot be
+	// verified statically (variable or dynamic path).
+	// 检测到写操作但无法静态验证其目标（变量或动态路径）时为 true。
+	unresolved bool
+}
+
+// isWriteCommand reports whether the command likely writes to the filesystem.
+// Kept as a thin wrapper for tests and callers that only need the boolean.
+// isWriteCommand 返回命令是否可能写入文件系统。作为薄包装保留给只需要
+// 布尔结果的测试和调用方。
 func isWriteCommand(command []string) bool {
+	return analyzeCommand(command).writes
+}
+
+// analyzeCommand splits the (possibly single-string, multi-statement) command
+// into statements at ; | || && & and newlines — quote-aware — and inspects
+// every statement, not just the first token. This closes the bypass where a
+// script like `$dir = ...; New-Item ...` slipped through because its first
+// token was a variable assignment.
+//
+// It is still a heuristic: obfuscated scripts (dynamic invocation via
+// variables, encoded commands) can evade it. The OS-level sandbox (tier 2)
+// is the real boundary; this layer only provides best-effort defense plus
+// good UX via precise error messages.
+//
+// analyzeCommand 将（可能是单字符串多语句的）命令按 ; | || && & 和换行切成
+// 语句段（引号感知），并检查每一段——而不只是第一个 token。这堵住了
+// `$dir = ...; New-Item ...` 这类因首 token 是变量赋值而绕过检测的脚本。
+//
+// 它仍是启发式：混淆脚本（通过变量动态调用、编码命令）仍可能绕过。
+// OS 级沙箱（第 2 档）才是真正的边界；本层只提供尽力而为的防御，
+// 以及通过精确错误信息带来的良好体验。
+func analyzeCommand(command []string) commandAnalysis {
+	var a commandAnalysis
 	if len(command) == 0 {
+		return a
+	}
+
+	tokens := splitScriptTokens(strings.Join(command, " "))
+	isSep := func(t string) bool {
+		return t == ";" || t == "|" || t == "||" || t == "&&" || t == "&"
+	}
+
+	for i := 0; i < len(tokens); {
+		if isSep(tokens[i]) {
+			i++
+			continue
+		}
+		// Collect the statement slice up to the next separator.
+		// 收集到下一个分隔符为止的语句片段。
+		start := i
+		for i < len(tokens) && !isSep(tokens[i]) {
+			i++
+		}
+		stmt := tokens[start:i]
+		a.merge(analyzeStatement(stmt))
+	}
+	return a
+}
+
+// analyzeStatement inspects one statement of a script.
+// analyzeStatement 检查脚本中的一条语句。
+func analyzeStatement(stmt []string) commandAnalysis {
+	var a commandAnalysis
+
+	prog := programName(stmt[0])
+	if writeCommands[prog] {
+		a.writes = true
+	}
+	if networkCommands[prog] {
+		a.network = true
+	}
+	if dynamicExecCommands[prog] {
+		a.writes = true
+		a.unresolved = true
+	}
+
+	// Scan the remaining tokens for redirections, path-like write targets,
+	// and network markers. In statements that use -Flag parameters, bare
+	// words may be flag values or content (e.g. `Set-Content -Path x 'data'`),
+	// so only path-like tokens are collected there; purely positional
+	// statements (`del file.txt`) may collect bare words as targets.
+	// 扫描其余 token，查找重定向、类路径写目标和网络标记。使用 -Flag 参数的
+	// 语句中，裸词可能是参数值或内容（如 `Set-Content -Path x 'data'`），
+	// 因此这类语句只收集类路径 token；纯位置参数语句（`del file.txt`）
+	// 可以把裸词作为目标收集。
+	hasFlags := false
+	for _, tok := range stmt[1:] {
+		if strings.HasPrefix(tok, "-") {
+			hasFlags = true
+			break
+		}
+	}
+	redirectTargetPending := false
+	for _, tok := range stmt[1:] {
+		switch tok {
+		case ">", ">>":
+			a.writes = true
+			redirectTargetPending = true
+			continue
+		}
+		if redirectTargetPending {
+			redirectTargetPending = false
+			// The token right after > is the redirect target, even if it
+			// does not look like a classic path.
+			// > 后面的 token 就是重定向目标，即使它不像典型路径。
+			a.targets = append(a.targets, stripQuotes(tok))
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			// Flags and named parameters are never targets.
+			// 标志和命名参数不会是写目标。
+			continue
+		}
+		if isPathLike(tok) {
+			clean := stripQuotes(tok)
+			if strings.ContainsAny(clean, "$(") {
+				// Variable or subexpression target: cannot verify statically.
+				// 变量或子表达式目标：无法静态验证。
+				if a.writes {
+					a.unresolved = true
+				}
+			} else if a.writes {
+				a.targets = append(a.targets, clean)
+			}
+			continue
+		}
+		// Quoted non-path tokens ('data', 'some text') are content values,
+		// never write targets.
+		// 带引号的非类路径 token（'data'、'some text'）是内容值，
+		// 不会是写目标。
+		if tok != stripQuotes(tok) {
+			continue
+		}
+		// Bare word (no separators) in a purely positional write statement is
+		// a path relative to the command cwd — resolvable, so collect it.
+		// 纯位置参数写语句中的裸词（无分隔符）是相对命令 cwd 的路径——
+		// 可解析，收集。
+		if a.writes && !hasFlags && !strings.HasPrefix(tok, "/") {
+			a.targets = append(a.targets, tok)
+		}
+	}
+
+	// Network marker scan (e.g. DownloadFile inside a script).
+	// 网络标记扫描（如脚本内嵌的 DownloadFile）。
+	for _, tok := range stmt {
+		lower := strings.ToLower(stripQuotes(tok))
+		for _, marker := range networkMarkers {
+			if strings.Contains(lower, marker) {
+				a.network = true
+			}
+		}
+	}
+
+	if a.writes && len(a.targets) == 0 && !a.unresolved {
+		// A write whose target we could not extract (e.g. `reg add HKCU\...`
+		// where the key is not path-like, or a bare `New-Item` with only
+		// flags) must fail closed.
+		// 无法提取目标的写操作（如 reg add HKCU\... 的键不是类路径，
+		// 或只有标志的裸 New-Item）必须 fail closed。
+		a.unresolved = true
+	}
+	return a
+}
+
+// merge folds another analysis into this one.
+// merge 将另一个分析结果合并进当前结果。
+func (a *commandAnalysis) merge(other commandAnalysis) {
+	a.writes = a.writes || other.writes
+	a.network = a.network || other.network
+	a.unresolved = a.unresolved || other.unresolved
+	a.targets = append(a.targets, other.targets...)
+}
+
+// splitScriptTokens splits a joined command string into tokens. Statement
+// separators (; | || && & and newlines) become their own tokens. Splitting is
+// quote-aware: quoted segments survive verbatim. Redirection > and >> also
+// become standalone tokens.
+// splitScriptTokens 将拼接后的命令字符串切分为 token。语句分隔符
+// （; | || && & 和换行）成为独立 token。切分是引号感知的：引号内的内容
+// 原样保留。重定向 > 和 >> 也成为独立 token。
+func splitScriptTokens(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch == '\'' && !inDouble:
+			inSingle = !inSingle
+			cur.WriteByte(ch)
+		case ch == '"' && !inSingle:
+			inDouble = !inDouble
+			cur.WriteByte(ch)
+		case inSingle || inDouble:
+			cur.WriteByte(ch)
+		case ch == ';' || ch == '\n' || ch == '\r':
+			flush()
+			tokens = append(tokens, ";")
+		case ch == '|':
+			flush()
+			if i+1 < len(s) && s[i+1] == '|' {
+				tokens = append(tokens, "||")
+				i++
+			} else {
+				tokens = append(tokens, "|")
+			}
+		case ch == '&':
+			flush()
+			if i+1 < len(s) && s[i+1] == '&' {
+				tokens = append(tokens, "&&")
+				i++
+			} else {
+				tokens = append(tokens, "&")
+			}
+		case ch == '>':
+			flush()
+			if i+1 < len(s) && s[i+1] == '>' {
+				tokens = append(tokens, ">>")
+				i++
+			} else {
+				tokens = append(tokens, ">")
+			}
+		case ch == ' ' || ch == '\t':
+			flush()
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return tokens
+}
+
+// programName normalizes a token into a lowercase program basename used for
+// blacklist lookups: quotes, path prefixes, drive letters, and common Windows
+// executable suffixes are stripped.
+// programName 将 token 规范化为用于黑名单查找的小写程序 basename：
+// 去除引号、路径前缀、盘符和常见 Windows 可执行文件后缀。
+func programName(tok string) string {
+	p := strings.ToLower(stripQuotes(tok))
+	if idx := strings.LastIndexAny(p, `/\`); idx >= 0 {
+		p = p[idx+1:]
+	}
+	for _, suffix := range []string{".exe", ".cmd", ".bat", ".com"} {
+		p = strings.TrimSuffix(p, suffix)
+	}
+	return p
+}
+
+// stripQuotes removes a single layer of surrounding single or double quotes.
+// stripQuotes 去除一层包裹的单引号或双引号。
+func stripQuotes(s string) string {
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+// isPathLike reports whether a token looks like a filesystem path worth
+// resolving: absolute Windows paths (backslash or drive letter), ~ paths,
+// ./ ../ paths, or slash paths (cmd-style flags like /f /s are excluded).
+// isPathLike 判断 token 是否像值得解析的文件系统路径：绝对 Windows 路径
+// （反斜杠或盘符）、~ 路径、./ ../ 路径或斜杠路径
+// （排除 /f /s 等 cmd 风格标志）。
+func isPathLike(tok string) bool {
+	t := stripQuotes(tok)
+	if t == "" {
 		return false
 	}
-
-	// Check for shell redirection operators in the joined command string.
-	// 检查连接后的命令字符串中是否包含 shell 重定向操作符。
-	joined := strings.Join(command, " ")
-	if strings.Contains(joined, ">") || strings.Contains(joined, ">>") {
+	if strings.Contains(t, `\`) {
 		return true
 	}
+	if len(t) >= 2 && t[1] == ':' && isDriveLetter(t[0]) {
+		return true
+	}
+	if strings.HasPrefix(t, "~") {
+		return true
+	}
+	if strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") {
+		return true
+	}
+	if strings.Contains(t, "/") {
+		// cmd.exe style flags: /f, /s, /q — short and separator-free.
+		// cmd.exe 风格标志：/f、/s、/q——短且不含分隔符。
+		if strings.HasPrefix(t, "/") && len(t) <= 3 && !strings.Contains(t[1:], "/") {
+			return false
+		}
+		return true
+	}
+	return false
+}
 
-	// Extract the program name from the first token (command may be a single
-	// verbatim string): lowercase, strip path prefix and .exe suffix.
-	// 从第一个 token 提取程序名称（command 可能是单个原样字符串）：
-	// 转为小写，去除路径前缀和 .exe 后缀。
-	prog := strings.ToLower(command[0])
-	if idx := strings.IndexAny(prog, " \t"); idx >= 0 {
-		prog = prog[:idx]
-	}
-	if idx := strings.LastIndex(prog, "/"); idx >= 0 {
-		prog = prog[idx+1:]
-	}
-	if idx := strings.LastIndex(prog, "\\"); idx >= 0 {
-		prog = prog[idx+1:]
-	}
-	if strings.HasSuffix(prog, ".exe") {
-		prog = prog[:len(prog)-4]
-	}
+func isDriveLetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
 
-	return writeCommands[prog]
+// resolveWriteTarget resolves a write target against the command cwd: ~
+// expands to the user home, relative paths join the cwd, and the result is
+// cleaned. The returned path preserves its original case.
+// resolveWriteTarget 相对命令 cwd 解析写目标：~ 展开为用户主目录，相对路径
+// 拼接 cwd，并清理结果。返回的路径保留原始大小写。
+func resolveWriteTarget(target, cwd string) string {
+	t := stripQuotes(target)
+	if t == "~" || strings.HasPrefix(t, `~\`) || strings.HasPrefix(t, `~/`) {
+		if home, err := os.UserHomeDir(); err == nil {
+			t = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(t, "~"), `\`))
+		}
+	}
+	if !filepath.IsAbs(t) && !strings.HasPrefix(t, `\`) {
+		t = filepath.Join(cwd, t)
+	}
+	return filepath.Clean(t)
+}
+
+// pathWithinRoots reports whether path is inside (or equal to) one of the
+// roots. Comparison is case-insensitive and separator-boundary aware, so
+// D:\Users1 is correctly rejected for root D:\Users.
+// pathWithinRoots 判断 path 是否位于某个 root 之内（或相等）。比较大小写
+// 不敏感且带分隔符边界，因此 D:\Users1 不会被 D:\Users 误判为可写。
+func pathWithinRoots(path string, roots []string) bool {
+	p := normalizeRootPath(path)
+	if p == "" {
+		return false
+	}
+	for _, root := range roots {
+		r := normalizeRootPath(root)
+		if r == "" {
+			continue
+		}
+		if p == r || strings.HasPrefix(p, r+`\`) || strings.HasPrefix(p, r+`/`) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeRootPath cleans and lowercases a path for comparison.
+// normalizeRootPath 清理并小写化路径以便比较。
+func normalizeRootPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if volume := filepath.VolumeName(p); volume != "" && len(p) == len(volume) {
+		// Bare drive like "D:" — keep as-is (cleaned).
+		// 裸盘符如 "D:"——原样保留（已清理）。
+		return strings.ToLower(filepath.Clean(p))
+	}
+	return strings.ToLower(filepath.Clean(p))
 }

@@ -173,7 +173,7 @@ const state = {
    满圈 1M：每轮 turn/tokenCount 通知带来的 inputTokens 即当前
    上下文规模（Responses API 每轮 input 都含全部历史），output 累计。 */
 const TOKEN_RING_MAX = 1000000;
-const TOKEN_RING_C = 2 * Math.PI * 15.5;
+const TOKEN_RING_C = 2 * Math.PI * 30;
 
 function formatTokenCount(n) {
   if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
@@ -194,6 +194,35 @@ function updateTokenRing() {
   $('token-ring-text').textContent = formatTokenCount(input);
   ring.title = '上下文用量 ' + input.toLocaleString() + ' / 1M tokens'
     + '（输出累计 ' + state.tokens.output.toLocaleString() + '）';
+}
+
+// 圆环数据持久化：按会话 id 存 localStorage；重启或切回会话后仍能显示。
+const TOKENS_KEY = 'actx.tokens';
+
+function loadTokenStore() {
+  try { return JSON.parse(localStorage.getItem(TOKENS_KEY)) || {}; } catch (e) { return {}; }
+}
+
+function persistTokens(convId) {
+  if (!convId) return;
+  const store = loadTokenStore();
+  store[convId] = { input: state.tokens.input, output: state.tokens.output, ts: Date.now() };
+  localStorage.setItem(TOKENS_KEY, JSON.stringify(store));
+}
+
+function restoreTokens(convId) {
+  const rec = convId ? loadTokenStore()[convId] : null;
+  state.tokens = rec ? { input: rec.input || 0, output: rec.output || 0 } : { input: 0, output: 0 };
+  updateTokenRing();
+}
+
+function forgetTokens(convId) {
+  if (!convId) return;
+  const store = loadTokenStore();
+  if (store[convId]) {
+    delete store[convId];
+    localStorage.setItem(TOKENS_KEY, JSON.stringify(store));
+  }
 }
 
 /* ---------------- theme (follow system / dark / light) ----------------
@@ -554,6 +583,7 @@ function handleNotification(msg) {
         state.tokens.input = params.inputTokens || 0;
         state.tokens.output += params.outputTokens || 0;
         updateTokenRing();
+        persistTokens(state.conversationId); // 重启/切回后圆环仍可见
       }
       break;
     case 'error':
@@ -925,6 +955,8 @@ async function saveModelProvider() {
     reasoningSummary: $('mp-summary').value,
     toolsWebSearch: $('mp-websearch').checked,
     activate: true,
+    // 热替换当前活跃会话：下一轮立即使用新供应商/模型（旧会话无需重建）。
+    conversationId: state.conversationId || '',
   };
   if (extra) params.extraParams = extra;
   const instructions = $('mp-instructions').value.trim();
@@ -939,7 +971,9 @@ async function saveModelProvider() {
     state.settings.model = res.model || state.settings.model;
     updateModelBtn();
     await loadModels();
-    toast('已启用 ' + mpSelected + '（' + state.settings.model + '），新会话生效');
+    toast(state.conversationId
+      ? '已启用 ' + mpSelected + '（' + state.settings.model + '），当前会话下轮生效'
+      : '已启用 ' + mpSelected + '（' + state.settings.model + '）');
   } catch (err) {
     toast(friendlySaveError(err && err.message));
   }
@@ -1213,6 +1247,7 @@ function restoreMessages(convId) {
   if (!convId) return;
   const html = loadMsgStore()[convId];
   if (html) $('messages').innerHTML = html;
+  restoreTokens(convId); // 恢复该会话的圆环用量
   scrollBottom();
 }
 
@@ -1495,6 +1530,7 @@ function deleteRecent(id) {
   const store = loadMsgStore();
   delete store[id];
   localStorage.setItem(MSG_KEY, JSON.stringify(store));
+  forgetTokens(id);
   if (state.conversationId === id) {
     state.conversationId = null;
     clearMessages();
@@ -1516,6 +1552,7 @@ function deleteWorkspace(name) {
     const store = loadMsgStore();
     delete store[ws.conversationId];
     localStorage.setItem(MSG_KEY, JSON.stringify(store));
+    forgetTokens(ws.conversationId);
     // 最近列表同步移除该会话条目。
     saveRecents(loadRecents().filter((r) => r.id !== ws.conversationId && r.wsName !== name));
     renderRecentList();
@@ -1785,6 +1822,9 @@ async function init() {
     $('server-dot').classList.add('ok');
     renderWorkspaceList(state.workspaceName || '');
     renderRecentList();
+    // 重启后圆环也可见：恢复最近一次会话的 token 用量。
+    const lastRecent = loadRecents()[0];
+    if (lastRecent) restoreTokens(lastRecent.id);
     loadModels();
   } catch (err) {
     showErrorBar('初始化失败：' + err.message);

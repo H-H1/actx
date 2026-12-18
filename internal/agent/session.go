@@ -511,13 +511,19 @@ func (s *Session) executeToolCall(ctx context.Context, turnID protocol.TurnId, i
 		cwd = s.config.Cwd
 	}
 
+	// The workspace root is always writable in workspace-write mode; config
+	// WritableRoots only lists additional directories.
+	// workspace-write 模式下工作区根目录始终可写；config 的 WritableRoots
+	// 只列出额外目录。
+	writableRoots := append([]string{s.config.Cwd}, s.config.WritableRoots...)
+
 	invocation := tools.ToolInvocation{
 		ToolName:       item.Name,
 		TurnID:         turnID,
 		CallID:         item.CallID,
 		Arguments:      item.Arguments,
 		Cwd:            cwd,
-		WritableRoots:  s.config.WritableRoots,
+		WritableRoots:  writableRoots,
 		SandboxPolicy:  s.config.SandboxPolicy,
 		ApprovalPolicy: s.config.ApprovalPolicy,
 		ApprovalCb: func(req tools.ApprovalRequest) bool {

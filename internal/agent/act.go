@@ -108,6 +108,52 @@ func RegisterBuiltinTools(registry *tools.ToolRegistry, apiKey, baseURL string) 
 	registry.Register(NewWebFetchTool(apiKey, baseURL))
 }
 
+// updateWebToolCredentials refreshes the provider credentials used by the
+// web_search/web_fetch tools after a hot settings swap. Tools without
+// credentials (or missing from the registry) are skipped silently.
+// updateWebToolCredentials 在设置热替换后刷新 web_search/web_fetch 工具
+// 使用的供应商凭证。无凭证或不在注册表中的工具静默跳过。
+func updateWebToolCredentials(registry *tools.ToolRegistry, apiKey, baseURL string) {
+	for _, name := range []protocol.ToolName{"web_search", "web_fetch"} {
+		exec, ok := registry.Get(name)
+		if !ok {
+			continue
+		}
+		if c, ok := exec.(interface{ setCredentials(apiKey, baseURL string) }); ok {
+			c.setCredentials(apiKey, baseURL)
+		}
+	}
+}
+
+// buildModelClient constructs a ModelClient bound to the given provider
+// endpoint and config's model, with provider extra params and reasoning
+// preferences applied.
+// buildModelClient 构建绑定到指定供应商端点与 config 模型的 ModelClient，
+// 并应用供应商额外参数与推理偏好。
+func buildModelClient(apiKey, baseURL string, cfg *config.Config) *model.ModelClient {
+	client := model.NewModelClient(apiKey, cfg.Model, baseURL)
+	applyClientParams(client, cfg)
+	return client
+}
+
+// applyClientParams copies provider extra params and reasoning preferences
+// from the config onto an existing client (used on hot-swap too).
+// applyClientParams 把 config 中的供应商额外参数与推理偏好复制到已有客户端
+// （热更新同样使用）。
+func applyClientParams(client *model.ModelClient, cfg *config.Config) {
+	// Provider-specific top-level request fields (e.g. reasoning knobs)
+	// from providers.json ride along on every request.
+	// providers.json 中供应商特有的顶层请求字段（如推理参数）随每个请求发送。
+	client.SetExtraParams(cfg.ModelExtraParams)
+	// Model-level reasoning effort (low/medium/high) overrides per-turn
+	// defaults on both wire formats.
+	// 模型级推理强度（low/medium/high）在两种传输格式上覆盖按轮次默认值。
+	client.SetReasoningEffort(cfg.ModelReasoningEffort)
+	// Reasoning summary preference rides on the reasoning object too.
+	// 推理摘要偏好同样随 reasoning 对象发送。
+	client.SetReasoningSummary(cfg.ModelReasoningSummary)
+}
+
 // Spawn creates a new ACTX instance and starts the background submission loop.
 // Spawn 创建一个新的 ACTX 实例并启动后台提交循环。
 // The caller is responsible for providing a configured ModelClient and a
@@ -133,19 +179,10 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 		// configured model and endpoint, speaking the Responses API.
 		// 构建绑定到所配置模型与端点的 OpenAI 兼容流式客户端，
 		// 使用 Responses API 传输格式。
-		args.ModelClient = model.NewModelClient(args.APIKey, args.Config.Model, args.BaseURL)
+		args.ModelClient = buildModelClient(args.APIKey, args.BaseURL, args.Config)
+	} else {
+		applyClientParams(args.ModelClient, args.Config)
 	}
-	// Provider-specific top-level request fields (e.g. reasoning knobs)
-	// from providers.json ride along on every request.
-	// providers.json 中供应商特有的顶层请求字段（如推理参数）随每个请求发送。
-	args.ModelClient.SetExtraParams(args.Config.ModelExtraParams)
-	// Model-level reasoning effort (low/medium/high) overrides per-turn
-	// defaults on both wire formats.
-	// 模型级推理强度（low/medium/high）在两种传输格式上覆盖按轮次默认值。
-	args.ModelClient.SetReasoningEffort(args.Config.ModelReasoningEffort)
-	// Reasoning summary preference rides on the reasoning object too.
-	// 推理摘要偏好同样随 reasoning 对象发送。
-	args.ModelClient.SetReasoningSummary(args.Config.ModelReasoningSummary)
 	// Fall back to an empty registry if none was provided.
 	// 如果未提供注册表，则回退到空注册表。
 	if args.Registry == nil {
@@ -341,6 +378,15 @@ func (c *ACTX) Submit(op protocol.Op) protocol.SubmissionId {
 	return sub.ID
 }
 
+// UpdateSettings submits a hot settings swap (provider access + model
+// parameters). The submission loop defers it while a turn runs, so the new
+// values take effect on the next turn without racing the running one.
+// UpdateSettings 提交一次设置热替换（供应商接入 + 模型参数）。提交循环会
+// 在轮次运行期间推迟该操作，因此新值在下一轮生效，不会与运行中的轮次竞争。
+func (c *ACTX) UpdateSettings(u *protocol.SettingsUpdate) protocol.SubmissionId {
+	return c.Submit(protocol.Op{Type: protocol.OpUpdateSettings, UpdateSettings: u})
+}
+
 // NextEvent returns the next event from the agent. The ok value is false
 // NextEvent 返回代理的下一个事件。当代理已关闭且不再产生更多事件时，
 // when the agent has shut down and no more events will be produced.
@@ -505,9 +551,14 @@ func (c *ACTX) submissionLoop(ctx context.Context) {
 				return
 			}
 			switch sub.Op.Type {
-			case protocol.OpUserInput, protocol.OpCompact:
+			case protocol.OpUserInput, protocol.OpCompact, protocol.OpUpdateSettings:
 				// Defer while a turn runs; dispatched immediately otherwise.
-				// 轮次运行期间推迟；否则立即分发。
+				// Deferring OpUpdateSettings guarantees the swap never races a
+				// running turn reading session.client/config or the web tools'
+				// credentials.
+				// 轮次运行期间推迟；否则立即分发。推迟 OpUpdateSettings
+				// 保证热替换不会与正在读取 client/config 或 web 工具凭证的
+				// 运行中轮次产生数据竞争。
 				if turnIdle {
 					startTurn(sub)
 				} else {
@@ -561,11 +612,85 @@ func (c *ACTX) handleSubmission(ctx context.Context, sub protocol.Submission) {
 		// Compact (summarize) the conversation context.
 		// 压缩（摘要化）对话上下文。
 		c.handleCompact(ctx, sub)
+	case protocol.OpUpdateSettings:
+		// Hot-swap provider access + model parameters for subsequent turns.
+		// 热替换供应商接入信息与模型参数，作用于后续轮次。
+		c.handleUpdateSettings(sub.Op.UpdateSettings)
 	default:
 		// Unknown ops are logged and dropped, not fatal.
 		// 未知 Op 记录日志后丢弃，不视为致命错误。
 		c.session.logger.Warn("unknown op type", "type", sub.Op.Type)
 	}
+}
+
+// handleUpdateSettings applies a settings hot-swap to the session. The
+// submission loop defers this op while a turn runs, so replacing
+// session.config/client and the web tools' credentials here is race-free.
+// handleUpdateSettings 对会话应用设置热替换。提交循环在轮次运行期间推迟
+// 本操作，因此此处替换 session.config/client 与 web 工具凭证不存在竞争。
+func (c *ACTX) handleUpdateSettings(u *protocol.SettingsUpdate) {
+	if u == nil {
+		return
+	}
+	s := c.session
+	// Both values are required: the model client and the web tools are both
+	// rebuilt around the provider endpoint, and a partial swap would leave
+	// them inconsistent.
+	// 两个值都必须提供：模型客户端与 web 工具都围绕供应商端点重建，
+	// 半截替换会留下不一致状态。
+	if u.APIKey == "" || u.BaseURL == "" {
+		s.logger.Warn("update_settings ignored: apiKey and baseUrl are required")
+		return
+	}
+	// Copy the runtime config snapshot and override the model-level fields
+	// plus the provider-scoped policies; instructions and cwd are
+	// intentionally preserved. Invalid policy values abort the whole swap so
+	// the thread never ends up half-updated.
+	// 复制运行时配置快照，覆盖模型级字段与供应商级策略；系统提示词与
+	// 工作目录保持不变。策略值非法时中止整个替换，避免线程处于半更新状态。
+	cfg := *s.config
+	if u.Model != "" {
+		cfg.Model = u.Model
+	}
+	if len(u.ExtraParams) > 0 {
+		cfg.ModelExtraParams = u.ExtraParams
+	}
+	if u.ReasoningEffort != "" {
+		cfg.ModelReasoningEffort = u.ReasoningEffort
+	}
+	if u.ReasoningSummary != "" {
+		cfg.ModelReasoningSummary = u.ReasoningSummary
+	}
+	if u.ApprovalPolicy != "" {
+		ap, err := config.ParseApprovalPolicy(u.ApprovalPolicy)
+		if err != nil {
+			s.logger.Warn("update_settings ignored: invalid approvalPolicy",
+				"approvalPolicy", u.ApprovalPolicy, "err", err)
+			return
+		}
+		cfg.ApprovalPolicy = ap
+	}
+	if u.SandboxPolicy != "" {
+		sp, err := config.ParseSandboxPolicy(u.SandboxPolicy)
+		if err != nil {
+			s.logger.Warn("update_settings ignored: invalid sandboxPolicy",
+				"sandboxPolicy", u.SandboxPolicy, "err", err)
+			return
+		}
+		cfg.SandboxPolicy = sp
+	}
+	// Rebuild the model client around the new provider/model and swap the
+	// snapshot atomically.
+	// 围绕新供应商/模型重建模型客户端，并原子替换快照。
+	s.config = &cfg
+	s.client = buildModelClient(u.APIKey, u.BaseURL, &cfg)
+	// Keep the turn log's request banner in sync with the new endpoint.
+	// 使轮次日志的请求横幅与新端点保持同步。
+	setTurnLogConfig(s.turnLog, &cfg, u.BaseURL)
+	// web_search/web_fetch talk to the provider too; refresh credentials.
+	// web_search/web_fetch 同样访问供应商接口；刷新其凭证。
+	updateWebToolCredentials(s.registry, u.APIKey, u.BaseURL)
+	s.logger.Info("session settings updated", "model", cfg.Model, "baseURL", u.BaseURL)
 }
 
 // handleUserInput processes a user input operation by starting a new turn.

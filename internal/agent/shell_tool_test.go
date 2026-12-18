@@ -165,3 +165,103 @@ func TestStripNestedPowerShellEnablesWriteDetection(t *testing.T) {
 		t.Fatal("nested Remove-Item should be blocked in read-only sandbox after stripping")
 	}
 }
+
+// TestIsWriteCommandMultiStatement 验证多语句脚本中非首位的写命令也能被检测到。
+// 这是日志中实际发生的绕过：首 token 是变量赋值，写命令藏在后续语句里。
+func TestIsWriteCommandMultiStatement(t *testing.T) {
+	bypass := `$dir = Join-Path $env:USERPROFILE 'codex_sandbox'; New-Item -ItemType Directory -Path $dir -Force | Out-Null; $file = Join-Path $dir 'hello.go'; Set-Content -LiteralPath $file 'x'`
+	if !isWriteCommand([]string{bypass}) {
+		t.Fatal("multi-statement script containing New-Item/Set-Content should be detected as write")
+	}
+	if isWriteCommand([]string{`$dir = Join-Path $env:USERPROFILE 'd'; Get-Content (Join-Path $dir 'f.txt')`}) {
+		t.Fatal("read-only script with variable assignments should be allowed")
+	}
+}
+
+// TestIsWriteCommandPipeSegments 验证管道后段的首 token 也被检查。
+func TestIsWriteCommandPipeSegments(t *testing.T) {
+	if !isWriteCommand([]string{"echo x | Out-File probe.txt"}) {
+		t.Fatal("pipe to Out-File should be detected as write")
+	}
+	if !isWriteCommand([]string{"Get-Content a.txt | Set-Content b.txt"}) {
+		t.Fatal("pipe to Set-Content should be detected as write")
+	}
+	if isWriteCommand([]string{"Get-ChildItem | Where-Object { $_.FullName }"}) {
+		t.Fatal("read-only pipeline should be allowed")
+	}
+}
+
+// TestIsWriteCommandRedirectTargets 验证重定向被视为写操作。
+func TestIsWriteCommandRedirectTargets(t *testing.T) {
+	if !isWriteCommand([]string{"echo hi > out.txt"}) {
+		t.Fatal("redirection should be detected as write")
+	}
+	if !isWriteCommand([]string{"echo hi >> out.txt"}) {
+		t.Fatal("append redirection should be detected as write")
+	}
+}
+
+// TestIsWriteCommandDynamicExec 验证动态执行命令按写命令处理（fail closed）。
+func TestIsWriteCommandDynamicExec(t *testing.T) {
+	if !isWriteCommand([]string{"iex (Get-Content script.ps1 -Raw)"}) {
+		t.Fatal("Invoke-Expression should fail closed as write")
+	}
+}
+
+// TestAnalyzeCommandNetwork 验证网络命令与内嵌网络标记的检测。
+func TestAnalyzeCommandNetwork(t *testing.T) {
+	for _, cmd := range []string{
+		"curl https://example.com",
+		`Invoke-WebRequest -Uri https://example.com`,
+		`$c = New-Object System.Net.WebClient; $c.DownloadFile('https://x/y', 'z')`,
+		"wget http://example.com/f",
+	} {
+		a := analyzeCommand([]string{cmd})
+		if !a.network {
+			t.Fatalf("%q should be detected as network", cmd)
+		}
+	}
+	a := analyzeCommand([]string{"Get-Content local.txt"})
+	if a.network || a.writes {
+		t.Fatal("local read should not be network or write")
+	}
+}
+
+// TestPathWithinRoots 验证大小写不敏感与分隔符边界匹配。
+func TestPathWithinRoots(t *testing.T) {
+	roots := []string{`d:\0GOSDK\actx`}
+	if !pathWithinRoots(`D:\0GOSDK\actx\internal\agent`, roots) {
+		t.Fatal("subdirectory of root should be inside")
+	}
+	if !pathWithinRoots(`d:\0GOSDK\actx`, roots) {
+		t.Fatal("root itself should be inside")
+	}
+	if pathWithinRoots(`D:\0GOSDK\actx2`, roots) {
+		t.Fatal("sibling with shared prefix must not be inside")
+	}
+	if pathWithinRoots(`C:\Users\1\codex_sandbox`, roots) {
+		t.Fatal("path outside root should not be inside")
+	}
+}
+
+// TestAnalyzeCommandTargets 验证写目标的提取与解析。
+func TestAnalyzeCommandTargets(t *testing.T) {
+	a := analyzeCommand([]string{"Set-Content hello.txt 'data'"})
+	if !a.writes || len(a.targets) != 1 || a.targets[0] != "hello.txt" {
+		t.Fatalf("unexpected analysis: %+v", a)
+	}
+	resolved := resolveWriteTarget(a.targets[0], `D:\ws`)
+	if resolved != `D:\ws\hello.txt` {
+		t.Fatalf("resolveWriteTarget = %q, want D:\\ws\\hello.txt", resolved)
+	}
+
+	// Variable target cannot be verified -> unresolved.
+	// 变量目标无法验证 -> unresolved。
+	a = analyzeCommand([]string{`New-Item -ItemType Directory -Path $dir -Force`})
+	if !a.writes || !a.unresolved {
+		t.Fatalf("variable target should be unresolved: %+v", a)
+	}
+	if len(a.targets) != 0 {
+		t.Fatalf("variable target should not be collected as literal: %+v", a.targets)
+	}
+}

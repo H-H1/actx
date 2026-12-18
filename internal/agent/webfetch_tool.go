@@ -47,6 +47,12 @@ func NewWebFetchTool(apiKey, baseURL string) *WebFetchTool {
 // Name 返回工具名称。
 func (t *WebFetchTool) Name() protocol.ToolName { return "web_fetch" }
 
+// setCredentials refreshes the tool's provider credentials (hot settings swap).
+// setCredentials 刷新工具的供应商凭证（设置热替换）。
+func (t *WebFetchTool) setCredentials(apiKey, baseURL string) {
+	t.client.setCredentials(apiKey, baseURL)
+}
+
 // Spec returns the tool specification for the model API.
 // Spec 返回用于模型 API 的工具规范。
 func (t *WebFetchTool) Spec() model.ToolSpec { return t.spec }

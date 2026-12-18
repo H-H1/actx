@@ -49,6 +49,20 @@ func newWebToolsClient(apiKey, baseURL string) *webToolsClient {
 	}
 }
 
+// setCredentials refreshes the client's provider credentials after a hot
+// settings swap. Only called between turns (the submission loop defers the
+// settings op while a turn runs), so plain writes are race-free.
+// setCredentials 在设置热替换后刷新客户端的供应商凭证。仅在轮次之间调用
+// （提交循环在轮次运行期间推迟设置操作），因此直接赋值不存在竞争。
+func (c *webToolsClient) setCredentials(apiKey, baseURL string) {
+	if baseURL != "" {
+		c.BaseURL = strings.TrimRight(baseURL, "/")
+	}
+	if apiKey != "" {
+		c.APIKey = apiKey
+	}
+}
+
 // postJSON sends a POST request with a JSON body to the given API path and
 // returns the status code and response body. Non-2xx responses are returned
 // with their status so callers can craft model-friendly error messages.
@@ -138,6 +152,12 @@ func NewWebSearchTool(apiKey, baseURL string) *WebSearchTool {
 // Name returns the tool name.
 // Name 返回工具名称。
 func (t *WebSearchTool) Name() protocol.ToolName { return "web_search" }
+
+// setCredentials refreshes the tool's provider credentials (hot settings swap).
+// setCredentials 刷新工具的供应商凭证（设置热替换）。
+func (t *WebSearchTool) setCredentials(apiKey, baseURL string) {
+	t.client.setCredentials(apiKey, baseURL)
+}
 
 // Spec returns the tool specification for the model API.
 // Spec 返回用于模型 API 的工具规范。

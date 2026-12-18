@@ -1382,6 +1382,11 @@ type ModelProviderSaveParams struct {
 	// Activate switches the server's active provider/model when true.
 	// Activate 为 true 时切换服务端当前启用的供应商与模型。
 	Activate bool `json:"activate,omitempty"`
+	// ConversationId optionally names a live thread to hot-swap to the saved
+	// provider/model right away (applied between turns, next turn uses it).
+	// ConversationId 可选指定一个活跃线程，保存后立即对其热替换为该
+	// 供应商/模型（轮次间应用，下一轮生效）。
+	ConversationId string `json:"conversationId,omitempty"`
 }
 
 // handleModelProviderSave stores a provider entry and optionally activates
@@ -1525,7 +1530,33 @@ func (s *Server) handleModelProviderSave(id json.RawMessage, params json.RawMess
 		cfg.ModelReasoningSummary = entry.ReasoningSummary
 		applyAgentParams(&cfg, entry)
 		s.cfg = &cfg
+		activeModel := cfg.Model
 		s.mu.Unlock()
+
+		// Hot-swap the caller's live thread too, if requested: its next turn
+		// immediately uses the newly activated provider/model and the saved
+		// approval/sandbox policies. Instructions and cwd are kept.
+		// 如调用方指定，则同时热替换其活跃线程：下一轮立即使用新启用的
+		// 供应商/模型以及保存的审批/沙箱策略。系统提示词与工作目录不变。
+		if p.ConversationId != "" {
+			s.mu.Lock()
+			ts := s.threads[p.ConversationId]
+			s.mu.Unlock()
+			if ts != nil {
+				ts.ACTX.UpdateSettings(&protocol.SettingsUpdate{
+					APIKey:           entry.APIKey,
+					BaseURL:          entry.BaseURL,
+					Model:            activeModel,
+					ExtraParams:      entry.ExtraParams,
+					ReasoningEffort:  entry.ReasoningEffort,
+					ReasoningSummary: entry.ReasoningSummary,
+					ApprovalPolicy:   entry.ApprovalPolicy,
+					SandboxPolicy:    entry.SandboxPolicy,
+				})
+				ts.model = activeModel
+				ts.provider = p.Provider
+			}
+		}
 	}
 	s.sendResponse(id, map[string]any{
 		"provider":    p.Provider,

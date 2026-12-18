@@ -157,6 +157,10 @@ type Op struct {
 	// ThreadRollback fields
 	// ThreadRollback 字段
 	RollbackTo int `json:"rollback_to,omitempty"`
+
+	// UpdateSettings fields
+	// UpdateSettings 字段
+	UpdateSettings *SettingsUpdate `json:"update_settings,omitempty"`
 }
 
 // OpType enumerates all operations the user can submit.
@@ -223,7 +227,49 @@ const (
 	// OpDynamicToolResponse 动态工具响应：对动态注册/调用的工具（dynamic tool）返回执行结果或响应。
 	// OpDynamicToolResponse Dynamic tool response: returns the execution result or response for a dynamically registered/invoked tool.
 	OpDynamicToolResponse OpType = "dynamic_tool_response"
+
+	// OpUpdateSettings 热更新会话设置：在不重启线程的前提下替换模型供应商接入
+	// 信息（API Key/baseURL）与模型级参数（模型 ID、推理参数等），下一轮生效。
+	// OpUpdateSettings Update settings: hot-swap the thread's provider access
+	// (API key/baseURL) and model-level parameters (model id, reasoning knobs);
+	// takes effect on the next turn without respawning the thread.
+	OpUpdateSettings OpType = "update_settings"
 )
+
+// SettingsUpdate carries the provider/model values applied by OpUpdateSettings.
+// Empty fields keep the thread's current value.
+// SettingsUpdate 携带 OpUpdateSettings 应用的供应商/模型取值；空字段沿用线程当前值。
+type SettingsUpdate struct {
+	// APIKey is the provider API key used to rebuild the model client.
+	// APIKey 是重建模型客户端所用的供应商 API 密钥。
+	APIKey string `json:"apiKey,omitempty"`
+	// BaseURL is the provider endpoint used to rebuild the model client.
+	// BaseURL 是重建模型客户端所用的供应商端点。
+	BaseURL string `json:"baseUrl,omitempty"`
+	// Model is the model id for subsequent turns.
+	// Model 是后续轮次使用的模型 ID。
+	Model string `json:"model,omitempty"`
+	// ExtraParams are provider-specific top-level request fields merged into
+	// every request body.
+	// ExtraParams 是合并进每个请求体的供应商特有顶层请求字段。
+	ExtraParams json.RawMessage `json:"extraParams,omitempty"`
+	// ReasoningEffort is the model-level reasoning effort.
+	// ReasoningEffort 是模型级推理强度。
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	// ReasoningSummary is the reasoning summary preference.
+	// ReasoningSummary 是推理摘要偏好。
+	ReasoningSummary string `json:"reasoningSummary,omitempty"`
+	// ApprovalPolicy switches the thread's approval policy ("never" or
+	// "on-request"); empty keeps the current one.
+	// ApprovalPolicy 切换线程的审批策略（"never" 或 "on-request"）；
+	// 留空沿用当前值。
+	ApprovalPolicy string `json:"approvalPolicy,omitempty"`
+	// SandboxPolicy switches the thread's sandbox policy ("read-only",
+	// "workspace-write" or "danger-full-access"); empty keeps the current one.
+	// SandboxPolicy 切换线程的沙箱策略（"read-only"、"workspace-write" 或
+	// "danger-full-access"）；留空沿用当前值。
+	SandboxPolicy string `json:"sandboxPolicy,omitempty"`
+}
 
 // NewUserInputOp creates a user input operation.
 // NewUserInputOp 创建一个用户输入操作。
