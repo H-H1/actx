@@ -192,8 +192,36 @@ function updateTokenRing() {
   fg.style.strokeDashoffset = TOKEN_RING_C * (1 - ratio);
   ring.classList.toggle('warn', ratio >= 0.85);
   $('token-ring-text').textContent = formatTokenCount(input);
-  ring.title = '上下文用量 ' + input.toLocaleString() + ' / 1M tokens'
+}
+
+// 浮窗文案（自绘 tooltip 用；每次悬停时取最新值）。
+function tokenRingTooltipText() {
+  return '上下文用量 ' + state.tokens.input.toLocaleString() + ' / 1M tokens'
     + '（输出累计 ' + state.tokens.output.toLocaleString() + '）';
+}
+
+/* ---------------- 自绘 UI 浮窗 ----------------
+   原生 title 气泡在悬停期间更新不刷新、小元素上需静止约 1s 才触发，
+   体验不稳定；改用 fixed 定位 + pointer-events:none 的浮层即时跟随。 */
+let uiTooltipEl = null;
+
+function showUiTooltip(anchor, text) {
+  if (!uiTooltipEl) {
+    uiTooltipEl = document.createElement('div');
+    uiTooltipEl.className = 'ui-tooltip hidden';
+    document.body.appendChild(uiTooltipEl);
+  }
+  uiTooltipEl.textContent = text;
+  uiTooltipEl.classList.remove('hidden');
+  const r = anchor.getBoundingClientRect();
+  uiTooltipEl.style.top = (r.bottom + 8) + 'px';
+  // 靠右对齐锚点、防溢出窗口；过窄时回退贴左缘。
+  const w = uiTooltipEl.offsetWidth;
+  uiTooltipEl.style.left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)) + 'px';
+}
+
+function hideUiTooltip() {
+  if (uiTooltipEl) uiTooltipEl.classList.add('hidden');
 }
 
 // 圆环数据持久化：按会话 id 存 localStorage；重启或切回会话后仍能显示。
@@ -1799,6 +1827,10 @@ async function init() {
   initAppearancePrefs();
   bindModelUI();
   bindMessagesDelegation(); // 工具卡片折叠/展开用事件委托，innerHTML 恢复后仍有效
+  // token 圆环浮窗：悬停即时显示，不依赖原生 title。
+  const ring = $('token-ring');
+  ring.addEventListener('mouseenter', () => showUiTooltip(ring, tokenRingTooltipText()));
+  ring.addEventListener('mouseleave', hideUiTooltip);
   actx.rpc.onNotification(handleNotification);
   actx.rpc.onExit(showConnBanner);
 
@@ -1822,9 +1854,11 @@ async function init() {
     $('server-dot').classList.add('ok');
     renderWorkspaceList(state.workspaceName || '');
     renderRecentList();
-    // 重启后圆环也可见：恢复最近一次会话的 token 用量。
-    const lastRecent = loadRecents()[0];
-    if (lastRecent) restoreTokens(lastRecent.id);
+    // 重启后圆环也可见：按最近使用时间恢复最后一次活跃会话的用量。
+    // 注意 recents 列表是"置顶优先"排序，[0] 不一定是最后使用的会话，
+    // 直接取 [0] 会在有置顶项时恢复到错误会话（圆环显示为空）。
+    const lastUsed = loadRecents().slice().sort((a, b) => b.ts - a.ts)[0];
+    if (lastUsed) restoreTokens(lastUsed.id);
     loadModels();
   } catch (err) {
     showErrorBar('初始化失败：' + err.message);
