@@ -167,13 +167,20 @@ const state = {
   modelList: [],        // model/list 结果（当前供应商的模型）
   itemEls: new Map(),   // itemId -> card element (started -> completed updates)
   tokens: { input: 0, output: 0 }, // 当前会话上下文用量（input 取最近一轮，output 累计）
+  // 生效的上下文窗口上限（来自服务端 initialize / 保存供应商响应）；
+  // 未拿到前回退 1M，避免圆环比例失真。
+  contextWindow: 1000000,
 };
 
 /* ---------------- token 用量圆环 ----------------
-   满圈 1M：每轮 turn/tokenCount 通知带来的 inputTokens 即当前
-   上下文规模（Responses API 每轮 input 都含全部历史），output 累计。 */
-const TOKEN_RING_MAX = 1000000;
+   满圈 = 生效的上下文窗口上限（initialize 返回，随模型管理保存更新）；
+   每轮 turn/tokenCount 通知带来的 inputTokens 即当前上下文规模
+   （Responses API 每轮 input 都含全部历史），output 累计。 */
 const TOKEN_RING_C = 2 * Math.PI * 30;
+
+function tokenRingMax() {
+  return state.contextWindow > 0 ? state.contextWindow : 1000000;
+}
 
 function formatTokenCount(n) {
   if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
@@ -184,9 +191,9 @@ function formatTokenCount(n) {
 function updateTokenRing() {
   const ring = $('token-ring');
   const { input } = state.tokens;
-  if (!input) { ring.classList.add('hidden'); return; }
+  if (!input) { ring.classList.add('hidden'); hideUiTooltip(); return; }
   ring.classList.remove('hidden');
-  const ratio = Math.min(input / TOKEN_RING_MAX, 1);
+  const ratio = Math.min(input / tokenRingMax(), 1);
   const fg = $('token-ring-fg');
   fg.style.strokeDasharray = TOKEN_RING_C;
   fg.style.strokeDashoffset = TOKEN_RING_C * (1 - ratio);
@@ -195,9 +202,24 @@ function updateTokenRing() {
 }
 
 // 浮窗文案（自绘 tooltip 用；每次悬停时取最新值）。
+function formatUsageK(n) {
+  if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+  return String(n);
+}
+
+function formatUsageShort(n) {
+  return formatTokenCount(n).replace(/\.0([KM])$/, '$1');
+}
+
 function tokenRingTooltipText() {
-  return '上下文用量 ' + state.tokens.input.toLocaleString() + ' / 1M tokens'
-    + '（输出累计 ' + state.tokens.output.toLocaleString() + '）';
+  const input = state.tokens.input;
+  const output = state.tokens.output;
+  const max = tokenRingMax();
+  const pct = max > 0 ? ((input / max) * 100).toFixed(1) : '0.0';
+  return pct + '% · ' + formatUsageK(input) + '/' + formatUsageK(max)
+    + ' 上下文已使用，输入：' + formatUsageShort(input)
+    + '，输出：' + formatUsageShort(output);
 }
 
 /* ---------------- 自绘 UI 浮窗 ----------------
@@ -213,11 +235,20 @@ function showUiTooltip(anchor, text) {
   }
   uiTooltipEl.textContent = text;
   uiTooltipEl.classList.remove('hidden');
+  // gBCR / innerWidth 是缩放后的视觉坐标，style.top/left 是布局坐标；
+  // 字体大小 zoom ≠ 100% 时须除以 zoom 换算，否则浮窗会落出窗口底部被裁掉。
+  const z = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
   const r = anchor.getBoundingClientRect();
-  uiTooltipEl.style.top = (r.bottom + 8) + 'px';
+  const w = uiTooltipEl.offsetWidth * z;
+  const h = uiTooltipEl.offsetHeight * z;
+  const gap = 8;
+  // 圆环贴近窗口底部，下方放不下时翻到上方显示。
+  let top = r.bottom + gap;
+  if (top + h > window.innerHeight - gap) top = Math.max(gap, r.top - gap - h);
   // 靠右对齐锚点、防溢出窗口；过窄时回退贴左缘。
-  const w = uiTooltipEl.offsetWidth;
-  uiTooltipEl.style.left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)) + 'px';
+  const left = Math.max(gap, Math.min(r.right - w, window.innerWidth - w - gap));
+  uiTooltipEl.style.top = (top / z) + 'px';
+  uiTooltipEl.style.left = (left / z) + 'px';
 }
 
 function hideUiTooltip() {
@@ -756,11 +787,9 @@ async function sendTurn(text) {
   state.conversationId = null;
   await createConversation();
   if (oldId && oldId !== state.conversationId) {
-    const store = loadMsgStore();
-    if (store[oldId]) {
-      store[state.conversationId] = store[oldId];
-      localStorage.setItem(MSG_KEY, JSON.stringify(store));
-    }
+    // 旧会话的消息仍在 DOM 里：直接写入新 id 的 JSONL 存档并删掉旧文件。
+    persistMessages();
+    actx.messages.delete(oldId).catch(() => {});
     // 最近条目同步迁移到新 id。
     updateRecentId(oldId, state.conversationId);
     renderRecentList();
@@ -998,6 +1027,13 @@ async function saveModelProvider() {
     $('mp-modal').classList.add('hidden');
     state.settings.model = res.model || state.settings.model;
     updateModelBtn();
+    if (res.contextWindow > 0) {
+      state.contextWindow = res.contextWindow;
+      updateTokenRing();
+      if (uiTooltipEl && !uiTooltipEl.classList.contains('hidden')) {
+        uiTooltipEl.textContent = tokenRingTooltipText();
+      }
+    }
     await loadModels();
     toast(state.conversationId
       ? '已启用 ' + mpSelected + '（' + state.settings.model + '），当前会话下轮生效'
@@ -1249,7 +1285,6 @@ function bindSidebar() {
    切换工作区不清空上下文——各自的消息按 conversationId 独立存档还原。 */
 
 const WS_KEY = 'actx.workspaces';
-const MSG_KEY = 'actx.messages';
 
 function loadWorkspaces() {
   try { return JSON.parse(localStorage.getItem(WS_KEY)) || []; } catch (e) { return []; }
@@ -1259,24 +1294,52 @@ function saveWorkspaces(list) {
   localStorage.setItem(WS_KEY, JSON.stringify(list));
 }
 
-function loadMsgStore() {
-  try { return JSON.parse(localStorage.getItem(MSG_KEY)) || {}; } catch (e) { return {}; }
-}
-
+// 消息存档改存 JSONL：每个会话一个文件 ~/.ACTX/front/messages/<id>.jsonl，
+// 每行一次完整快照，追加写、恢复取最后一条有效快照（由主进程 IPC 落盘）。
+// 快照同时携带 token 用量，避免 localStorage 未及时刷盘导致圆环数据丢失。
 function persistMessages() {
   if (!state.conversationId) return;
-  const store = loadMsgStore();
-  store[state.conversationId] = $('messages').innerHTML;
-  localStorage.setItem(MSG_KEY, JSON.stringify(store));
+  const html = $('messages').innerHTML;
+  const tokens = { input: state.tokens.input, output: state.tokens.output };
+  actx.messages.append(state.conversationId, html, tokens).catch(() => {});
 }
 
-function restoreMessages(convId) {
+async function restoreMessages(convId) {
   clearMessages();
   if (!convId) return;
-  const html = loadMsgStore()[convId];
-  if (html) $('messages').innerHTML = html;
-  restoreTokens(convId); // 恢复该会话的圆环用量
+  const rec = await actx.messages.read(convId).catch(() => null);
+  if (rec && rec.html) $('messages').innerHTML = rec.html;
+  // localStorage 里没有该会话用量时，用消息存档快照里的用量兜底。
+  if (rec && rec.tokens && !loadTokenStore()[convId]) {
+    state.tokens = { input: rec.tokens.input || 0, output: rec.tokens.output || 0 };
+    updateTokenRing();
+  } else {
+    restoreTokens(convId); // 恢复该会话的圆环用量
+  }
   scrollBottom();
+}
+
+// 一次性把旧版 localStorage 的整包消息存档迁移为按会话的 JSONL 文件；
+// 全部写成功后再清掉旧 key，失败则保留以便下次启动重试。
+async function migrateLegacyMessages() {
+  let store;
+  try {
+    store = JSON.parse(localStorage.getItem('actx.messages')) || {};
+  } catch (e) {
+    store = {};
+  }
+  const ids = Object.keys(store);
+  if (!ids.length) return;
+  let ok = true;
+  for (const id of ids) {
+    if (typeof store[id] !== 'string') continue;
+    try {
+      await actx.messages.append(id, store[id]);
+    } catch (e) {
+      ok = false;
+    }
+  }
+  if (ok) localStorage.removeItem('actx.messages');
 }
 
 /* ---------------- 最近会话（工作区项目 + 默认新建任务） ----------------
@@ -1368,7 +1431,7 @@ function renderRecentList() {
 }
 
 // 点按最近条目：工作区会话回到对应工作区；默认任务直接恢复其上下文。
-function switchToRecent(id) {
+async function switchToRecent(id) {
   if (state.busy) { toast('请先停止当前任务'); return; }
   const entry = loadRecents().find((r) => r.id === id);
   if (!entry || id === state.conversationId) return;
@@ -1381,7 +1444,7 @@ function switchToRecent(id) {
   state.workspaceName = null;
   renderWorkspaceList('');
   state.conversationId = id;
-  restoreMessages(id);
+  await restoreMessages(id);
   touchRecent(id);
   renderRecentList();
   toast('已切换到最近会话');
@@ -1423,7 +1486,7 @@ async function switchWorkspace(name) {
   state.workspaceName = name || null;
   renderWorkspaceList(name);
   state.conversationId = (ws && ws.conversationId) || null;
-  restoreMessages(state.conversationId);
+  await restoreMessages(state.conversationId);
   if (state.conversationId) {
     touchRecent(state.conversationId, name || null);
     renderRecentList();
@@ -1555,9 +1618,7 @@ function deleteRecent(id) {
   }
   if (!confirm('删除该任务？其消息存档与后端持久化记录也将删除。')) { closeWsMenu(); return; }
   saveRecents(loadRecents().filter((r) => r.id !== id));
-  const store = loadMsgStore();
-  delete store[id];
-  localStorage.setItem(MSG_KEY, JSON.stringify(store));
+  actx.messages.delete(id).catch(() => {});
   forgetTokens(id);
   if (state.conversationId === id) {
     state.conversationId = null;
@@ -1577,9 +1638,7 @@ function deleteWorkspace(name) {
   if (!confirm('删除工作区「' + name + '」？其消息存档也将一并删除。')) { closeWsMenu(); return; }
   saveWorkspaces(loadWorkspaces().filter((w) => w.name !== name));
   if (ws.conversationId) {
-    const store = loadMsgStore();
-    delete store[ws.conversationId];
-    localStorage.setItem(MSG_KEY, JSON.stringify(store));
+    actx.messages.delete(ws.conversationId).catch(() => {});
     forgetTokens(ws.conversationId);
     // 最近列表同步移除该会话条目。
     saveRecents(loadRecents().filter((r) => r.id !== ws.conversationId && r.wsName !== name));
@@ -1819,6 +1878,7 @@ function showConnBanner(info) {
 
 async function init() {
   applyTheme(currentTheme()); // restore remembered theme / 恢复记忆的主题
+  if (actx.messages) await migrateLegacyMessages(); // 旧 localStorage 存档 → JSONL
   bindTitlebar();
   bindSidebar();
   bindComposer();
@@ -1843,6 +1903,9 @@ async function init() {
     });
     actx.rpc.notify('initialized', {});
     state.ready = true;
+    if (initRes && initRes.contextWindow > 0) {
+      state.contextWindow = initRes.contextWindow;
+    }
     // 检测 app-server 重启：launchId 与上次不同 → 所有内存线程已失效。
     // 标记 staleThreads，之后首次发送走静默重建（迁移消息存档，不再
     // 弹「原会话已失效」提示）。
@@ -1854,11 +1917,21 @@ async function init() {
     $('server-dot').classList.add('ok');
     renderWorkspaceList(state.workspaceName || '');
     renderRecentList();
-    // 重启后圆环也可见：按最近使用时间恢复最后一次活跃会话的用量。
-    // 注意 recents 列表是"置顶优先"排序，[0] 不一定是最后使用的会话，
-    // 直接取 [0] 会在有置顶项时恢复到错误会话（圆环显示为空）。
+    // 重启后恢复最后一次活跃会话（消息 + 圆环用量 + 所属工作区），
+    // 与关闭前端前保持一致；取 recents 中 ts 最大的一条（置顶不影响）。
     const lastUsed = loadRecents().slice().sort((a, b) => b.ts - a.ts)[0];
-    if (lastUsed) restoreTokens(lastUsed.id);
+    if (lastUsed) {
+      const ws = lastUsed.wsName
+        ? loadWorkspaces().find((w) => w.name === lastUsed.wsName)
+        : null;
+      if (ws) {
+        state.workspaceName = ws.name;
+        state.workspace = ws.path || state.repoRoot;
+        renderWorkspaceList(ws.name);
+      }
+      state.conversationId = lastUsed.id;
+      await restoreMessages(lastUsed.id);
+    }
     loadModels();
   } catch (err) {
     showErrorBar('初始化失败：' + err.message);

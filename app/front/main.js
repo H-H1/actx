@@ -168,6 +168,95 @@ ipcMain.on('rpc:respond', (_event, id, result) => {
 
 ipcMain.handle('app:info', () => ({ repoRoot, binPath, platform: process.platform }));
 
+/* ---------------- message archive (JSONL per conversation) ---------------- */
+// Each conversation's rendered message archive lives in its own JSONL file
+// under ~/.ACTX/front/messages/<id>.jsonl. Every line is a full snapshot
+// {ts, html}. Append-only; reading takes the last valid line. Keeps large
+// message data out of localStorage and survives crashes to the last write.
+// 每个会话的渲染消息存档存放在 ~/.ACTX/front/messages/<id>.jsonl，每行是
+// 一次完整快照 {ts, html}，追加写；恢复时取最后一条有效行。把大数据移出
+// localStorage，崩溃最多丢最后一次写入。
+const messagesDir = path.join(os.homedir(), '.ACTX', 'front', 'messages');
+const MSG_COMPACT_BYTES = 512 * 1024;
+
+function msgFilePath(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new Error('invalid conversation id');
+  }
+  return path.join(messagesDir, id + '.jsonl');
+}
+
+ipcMain.handle('msg:read', (_event, id) => {
+  let file;
+  try {
+    file = msgFilePath(id);
+  } catch {
+    return null;
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = raw.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const rec = JSON.parse(line);
+      if (rec && typeof rec.html === 'string') {
+        return { html: rec.html, tokens: rec.tokens || null };
+      }
+    } catch {
+      // skip a torn/corrupt line and keep looking backwards
+    }
+  }
+  return null;
+});
+
+ipcMain.handle('msg:append', (_event, id, html, tokens) => {
+  if (typeof html !== 'string') return;
+  const file = msgFilePath(id);
+  fs.mkdirSync(messagesDir, { recursive: true });
+  const rec = { ts: Date.now(), html };
+  // 快照同时带上该会话的 token 用量，使圆环数据与消息存档一起落盘，
+  // 即使 localStorage 尚未刷盘也能按存档恢复。
+  if (tokens && typeof tokens === 'object') {
+    rec.tokens = { input: tokens.input || 0, output: tokens.output || 0 };
+  }
+  const line = JSON.stringify(rec) + '\n';
+  fs.appendFileSync(file, line, 'utf8');
+  // Each line is a complete snapshot, so when the file grows past the
+  // threshold the latest line alone is sufficient: rewrite atomically via
+  // a temp file + rename.
+  // 每行都是完整快照，文件超过阈值后只保留最新一行即可：临时文件 + 重命名
+  // 原子替换。
+  try {
+    if (fs.statSync(file).size > MSG_COMPACT_BYTES) {
+      const tmp = file + '.tmp';
+      fs.writeFileSync(tmp, line, 'utf8');
+      fs.renameSync(tmp, file);
+    }
+  } catch {
+    // compaction is best-effort
+  }
+});
+
+ipcMain.handle('msg:delete', (_event, id) => {
+  let file;
+  try {
+    file = msgFilePath(id);
+  } catch {
+    return;
+  }
+  try {
+    fs.unlinkSync(file);
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+});
+
 // Native directory picker for workspace creation. Returns the picked path or
 // null when cancelled. 新建工作区时选择目录；取消返回 null。
 ipcMain.handle('dialog:pick-directory', async () => {

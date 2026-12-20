@@ -218,6 +218,12 @@ type InitializeResponse struct {
 	// LaunchID 是每进程随机 id；客户端与持久化的值比对以检测
 	// app-server 重启。
 	LaunchID string `json:"launchId,omitempty"`
+	// ContextWindow is the effective model context-window token limit (from
+	// the active provider's saved override or the default), used by the
+	// client to render token-usage ring/tooltip against the real limit.
+	// ContextWindow 是生效的模型上下文窗口上限（来自当前供应商保存的
+	// 覆盖值或默认值），供客户端按真实上限渲染 token 用量圆环/浮窗。
+	ContextWindow int `json:"contextWindow,omitempty"`
 }
 
 // --- Thread / Turn / item types (v2) ---

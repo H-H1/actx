@@ -12,6 +12,14 @@ contextBridge.exposeInMainWorld('actx', {
   // 系统目录选择框；取消时返回 null。
   pickDirectory: () => ipcRenderer.invoke('dialog:pick-directory'),
 
+  // Per-conversation message archive persisted as JSONL under ~/.ACTX/front/messages.
+  // 按会话存的消息存档（JSONL，位于 ~/.ACTX/front/messages）。
+  messages: {
+    read: (id) => ipcRenderer.invoke('msg:read', id),
+    append: (id, html, tokens) => ipcRenderer.invoke('msg:append', id, html, tokens),
+    delete: (id) => ipcRenderer.invoke('msg:delete', id),
+  },
+
   rpc: {
     // request(method, params) -> Promise resolved with JSON-RPC result.
     request: (method, params) => ipcRenderer.invoke('rpc:request', method, params || {}),

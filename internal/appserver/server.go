@@ -589,6 +589,8 @@ func (s *Server) handleInitialize(id json.RawMessage, params json.RawMessage) {
 		// 每进程启动 id：前端与保存值比对以检测 app-server 重启（内存
 		// 线程全部失效），下次发送时静默重建会话。
 		LaunchID: s.launchID,
+		// 生效上下文窗口：前端圆环/浮窗按真实上限显示。
+		ContextWindow: s.cfg.ModelContextWindow,
 	}
 	s.sendResponse(id, resp)
 }
@@ -1559,10 +1561,11 @@ func (s *Server) handleModelProviderSave(id json.RawMessage, params json.RawMess
 		}
 	}
 	s.sendResponse(id, map[string]any{
-		"provider":    p.Provider,
-		"activated":   p.Activate,
-		"model":       s.cfg.Model,
-	}) 
+		"provider":      p.Provider,
+		"activated":     p.Activate,
+		"model":         s.cfg.Model,
+		"contextWindow": s.cfg.ModelContextWindow,
+	})
 }
 
 // --- Account handlers ---
