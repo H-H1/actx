@@ -50,6 +50,10 @@ $env:ACTX_BIN = "D:\some\other\actx.exe"; npm run start
 | `window:minimize / maximize / close` | renderer → main | 自定义标题栏窗口控制 |
 | `window:maximized` | main → renderer | 同步最大化状态（切换 □ / 还原图标） |
 | `app:info` | renderer → main (invoke) | 返回 `{repoRoot, binPath, platform}`，repoRoot 作为会话 cwd |
+| `dialog:pick-files` | renderer → main (invoke) | 附件多选文件对话框，返回路径数组 |
+| `file:inspect` | renderer → main (invoke) | 附件元数据（大小、类型、图片 data-url 缩略图） |
+| `file:read-context` | renderer → main (invoke) | 发送时读取文件文本（上限 128KB；图片/二进制仅返回元数据） |
+| `workspace:list-files` | renderer → main (invoke) | 列出工作区文件供 @ 上下文引用搜索 |
 
 ## actx app-server 协议速查（旧代 Electron 别名）
 
@@ -77,7 +81,11 @@ $env:ACTX_BIN = "D:\some\other\actx.exe"; npm run start
 
 - 插件 Tab：仅高亮切换 + 空内容占位面板。
 - 「需要我」「搜索」：toast 占位。
-- 附件（+）、上下文引用（@）、麦克风：toast 占位。
+- 附件（+）：原生多选文件或拖入文件，输入框上方显示可移除标签；发送时文本文件内容以
+  `<context>` 代码块附在消息之后（单文件上限 128KB，图片/二进制仅附路径）。
+- 上下文引用（@）：点击 @ 按钮或在输入框键入 `@` 打开工作区文件搜索面板，支持键盘选择；
+  引用文件与附件一起注入上下文。
+- 麦克风：toast 占位。
 - 自动审批下拉：仅 UI 状态，不改变服务端审批策略。
 - 模型下拉：数据来自 `model/list`，选中仅显示用。
 - 工作区项目切换 / 最近文件 / 底部功能矩阵（Repo Wiki 等）：占位数据 + toast。

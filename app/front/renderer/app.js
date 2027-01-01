@@ -171,6 +171,9 @@ const state = {
   // 生效的上下文窗口上限（来自服务端 initialize / 保存供应商响应）；
   // 未拿到前回退 1M，避免圆环比例失真。
   contextWindow: 1000000,
+  platform: '',          // process.platform（决定引用文件的路径分隔符）
+  attachments: [],       // 待发送附件：{id,path,name,ext,size,kind,dataUrl}
+  references: [],        // 待发送上下文引用：{id,rel,path,name}
 };
 
 /* ---------------- token 用量圆环 ----------------
@@ -446,12 +449,31 @@ function setBusyUI(busy) {
 
 /* ---------------- message rendering ---------------- */
 
-function appendUserMessage(text) {
+function appendUserMessage(text, attachments, references) {
+  const atts = attachments || [];
+  const refs = references || [];
   const div = document.createElement('div');
   div.className = 'msg user';
   const bubble = document.createElement('div');
   bubble.className = 'bubble';
-  bubble.textContent = text;
+  // 附件/引用标签只展示名称与大小，不写入图片 dataUrl，避免消息存档膨胀。
+  if (refs.length || atts.length) {
+    const ctx = document.createElement('div');
+    ctx.className = 'bubble-context';
+    refs.forEach((ref) => {
+      ctx.appendChild(ctxChipElement({ type: 'ref', label: ref.rel, title: ref.path || ref.rel }));
+    });
+    atts.forEach((att) => {
+      ctx.appendChild(ctxChipElement({ type: 'att', label: att.name, title: att.path, meta: formatBytes(att.size) }));
+    });
+    bubble.appendChild(ctx);
+  }
+  if (text) {
+    const body = document.createElement('div');
+    body.className = 'bubble-text';
+    body.textContent = text;
+    bubble.appendChild(body);
+  }
   div.appendChild(bubble);
   $('messages').appendChild(div);
   scrollBottom();
@@ -809,6 +831,7 @@ async function startNewTask() {
   hideErrorBar();
   persistMessages(); // 换新会话前，把当前消息存回它的 conversationId
   clearMessages();
+  clearComposerContext();
   state.conversationId = null;
   try {
     await createConversation();
@@ -825,7 +848,9 @@ async function handleSend() {
   if (state.busy) { toast('当前任务进行中，可点击停止按钮中断'); return; }
   const input = $('prompt-input');
   const text = input.value.trim();
-  if (!text) return;
+  const attachments = state.attachments.slice();
+  const references = state.references.slice();
+  if (!text && !attachments.length && !references.length) return;
   if (!state.conversationId) {
     try {
       await createConversation();
@@ -834,20 +859,26 @@ async function handleSend() {
       return;
     }
   }
-  appendUserMessage(text);
+  appendUserMessage(text, attachments, references);
   input.value = '';
+  state.attachments = [];
+  state.references = [];
+  renderComposerChips();
+  closeContextPanel();
   autoResize();
   hideErrorBar();
-  // 最近列表：默认任务用首条消息命名，并把当前会话置顶。
+  // 最近列表：默认任务用首条消息命名，并把当前会话置顶；仅附件/引用时用其名称兜底。
   const rec = loadRecents().find((r) => r.id === state.conversationId);
   if (rec && !rec.wsName && !rec.name) {
-    touchRecent(state.conversationId, null, text.length > 24 ? text.slice(0, 24) + '…' : text);
+    const titleSource = text || (attachments[0] ? attachments[0].name : references[0] ? references[0].rel : '');
+    touchRecent(state.conversationId, null, titleSource.length > 24 ? titleSource.slice(0, 24) + '…' : titleSource);
   } else {
     touchRecent(state.conversationId);
   }
   renderRecentList();
   try {
-    await sendTurn(text);
+    const payloadText = await buildTurnText(text, attachments, references);
+    await sendTurn(payloadText);
   } catch (err) {
     showErrorBar('发送失败：' + err.message);
   }
@@ -1543,6 +1574,7 @@ async function switchToRecent(id) {
     return;
   }
   persistMessages();
+  clearComposerContext();
   state.workspace = state.repoRoot;
   state.workspaceName = null;
   renderWorkspaceList('');
@@ -1585,6 +1617,7 @@ async function switchWorkspace(name) {
   if (state.compacting) { renderWorkspaceList(state.workspaceName || ''); toast('正在压缩上下文，请稍候'); return; }
   if (state.busy) { renderWorkspaceList(state.workspaceName || ''); toast('请先停止当前任务'); return; }
   persistMessages();
+  clearComposerContext();
   const ws = loadWorkspaces().find((w) => w.name === name) || null;
   state.workspace = (ws && ws.path) || state.repoRoot;
   state.workspaceName = name || null;
@@ -1775,6 +1808,452 @@ function createWorkspaceFromModal() {
   switchWorkspace(name);
 }
 
+/* ---------------- 附件（+）与上下文引用（@） ----------------
+   + 按钮 / 拖入文件 → 附件标签；@ 按钮或输入 "@" → 搜索并引用工作区文件。
+   发送时把文件内容以 <context> 代码块附加在用户消息之后（文本内联，图片/二进制给路径），
+   气泡里只展示标签与用户文本，避免把大段文件内容刷进聊天记录。 */
+
+const ATTACH_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
+const FILE_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+const LANG_BY_EXT = {
+  '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript', '.jsx': 'jsx',
+  '.ts': 'typescript', '.tsx': 'tsx', '.json': 'json', '.go': 'go', '.py': 'python',
+  '.html': 'html', '.htm': 'html', '.css': 'css', '.scss': 'scss', '.md': 'markdown',
+  '.sh': 'bash', '.bash': 'bash', '.ps1': 'powershell', '.bat': 'bat', '.yml': 'yaml',
+  '.yaml': 'yaml', '.toml': 'toml', '.sql': 'sql', '.java': 'java', '.c': 'c',
+  '.h': 'c', '.cpp': 'cpp', '.hpp': 'cpp', '.rs': 'rust', '.xml': 'xml', '.svg': 'xml',
+  '.ini': 'ini',
+};
+
+let ctxSeq = 0;
+function nextCtxId() { ctxSeq += 1; return 'ctx-' + Date.now().toString(36) + '-' + ctxSeq; }
+
+function formatBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+
+function langFromExt(ext) {
+  return LANG_BY_EXT[String(ext || '').toLowerCase()] || '';
+}
+
+function joinWorkspacePath(root, rel) {
+  const sep = state.platform === 'win32' ? '\\' : '/';
+  const base = String(root || '').replace(/[\\/]+$/, '');
+  const tail = String(rel || '').split('/').filter(Boolean).join(sep);
+  return base && tail ? base + sep + tail : base || tail;
+}
+
+// 附件 / 引用通用标签：type 'att' 为附件（带缩略图或回形针），'ref' 为 @ 引用。
+function ctxChipElement(opts) {
+  const chip = document.createElement('span');
+  chip.className = 'ctx-chip ' + opts.type;
+  if (opts.title) chip.title = opts.title;
+  if (opts.type === 'att' && opts.dataUrl) {
+    const img = document.createElement('img');
+    img.className = 'ctx-thumb';
+    img.src = opts.dataUrl;
+    img.alt = '';
+    chip.appendChild(img);
+  } else if (opts.type === 'ref') {
+    const ico = document.createElement('span');
+    ico.className = 'ctx-ico ctx-ico-ref';
+    ico.textContent = '@';
+    chip.appendChild(ico);
+  } else {
+    const ico = document.createElement('span');
+    ico.className = 'ctx-ico';
+    ico.innerHTML = ATTACH_ICON_SVG;
+    chip.appendChild(ico);
+  }
+  const label = document.createElement('span');
+  label.className = 'ctx-label';
+  label.textContent = opts.label || '';
+  chip.appendChild(label);
+  if (opts.meta) {
+    const meta = document.createElement('span');
+    meta.className = 'ctx-meta';
+    meta.textContent = opts.meta;
+    chip.appendChild(meta);
+  }
+  if (opts.removable) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ctx-remove';
+    btn.title = '移除';
+    btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (opts.onRemove) opts.onRemove();
+    });
+    chip.appendChild(btn);
+  }
+  return chip;
+}
+
+function renderComposerChips() {
+  const wrap = $('composer-chips');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  const total = state.references.length + state.attachments.length;
+  wrap.classList.toggle('hidden', total === 0);
+  state.references.forEach((ref) => {
+    wrap.appendChild(ctxChipElement({
+      type: 'ref', label: ref.rel, title: ref.path || ref.rel, removable: true,
+      onRemove: () => {
+        state.references = state.references.filter((r) => r.id !== ref.id);
+        renderComposerChips();
+      },
+    }));
+  });
+  state.attachments.forEach((att) => {
+    wrap.appendChild(ctxChipElement({
+      type: 'att', label: att.name, title: att.path, meta: formatBytes(att.size),
+      dataUrl: att.dataUrl, removable: true,
+      onRemove: () => {
+        state.attachments = state.attachments.filter((a) => a.id !== att.id);
+        renderComposerChips();
+      },
+    }));
+  });
+}
+
+function clearComposerContext() {
+  state.attachments = [];
+  state.references = [];
+  renderComposerChips();
+  closeContextPanel();
+}
+
+// 组装发送给后端的文本：用户原文在前（后端用首行做会话预览），文件内容附在其后。
+async function buildTurnText(text, attachments, references) {
+  const entries = [];
+  (references || []).forEach((r) => entries.push({ label: r.rel, path: r.path }));
+  (attachments || []).forEach((a) => entries.push({ label: a.path, path: a.path }));
+  if (!entries.length) return text;
+  const seen = new Set();
+  const blocks = [];
+  for (const entry of entries) {
+    if (!entry.path || seen.has(entry.path)) continue;
+    seen.add(entry.path);
+    let res;
+    try {
+      res = await actx.readContextFile(entry.path);
+    } catch (err) {
+      res = { ok: false, error: err.message };
+    }
+    if (!res || res.ok === false) {
+      blocks.push('File: ' + entry.label + '（读取失败：' + ((res && res.error) || '未知错误') + '）');
+      continue;
+    }
+    if (res.kind === 'text') {
+      const content = res.content || '';
+      const fence = content.includes('```') ? '````' : '```';
+      const lang = langFromExt(res.ext);
+      const note = res.truncated
+        ? '（内容已截断，仅内联前 ' + content.length + ' 字符 / 共 ' + res.size + ' 字节）'
+        : '';
+      blocks.push('File: ' + entry.label + note + '\n' + fence + lang + '\n' + content +
+        (content.endsWith('\n') ? '' : '\n') + fence);
+    } else {
+      const kindLabel = res.kind === 'image' ? '图片' : '二进制文件';
+      blocks.push('File: ' + entry.label + '（' + kindLabel + '，' + res.size + ' 字节，未内联内容，可按路径读取）');
+    }
+  }
+  if (!blocks.length) return text;
+  const contextBlock = '<context>\n' + blocks.join('\n\n') + '\n</context>';
+  return text ? text + '\n\n' + contextBlock : contextBlock;
+}
+
+async function addAttachments(paths) {
+  const existing = new Set(state.attachments.map((a) => a.path));
+  const fresh = [];
+  (paths || []).forEach((p) => {
+    if (typeof p === 'string' && p && !existing.has(p)) {
+      existing.add(p);
+      fresh.push(p);
+    }
+  });
+  if (!fresh.length) {
+    if ((paths || []).length) toast('附件已在列表中');
+    return;
+  }
+  const added = [];
+  for (const p of fresh) {
+    try {
+      const info = await actx.inspectFile(p);
+      if (!info || info.ok === false) {
+        toast('无法添加附件：' + ((info && info.error) || p));
+        continue;
+      }
+      added.push({
+        id: nextCtxId(), path: info.path, name: info.name, ext: info.ext,
+        size: info.size, kind: info.kind, dataUrl: info.dataUrl || null,
+      });
+    } catch (err) {
+      toast('无法添加附件：' + err.message);
+    }
+  }
+  if (added.length) {
+    state.attachments.push(...added);
+    renderComposerChips();
+  }
+}
+
+async function pickAttachments() {
+  if (!actx.pickFiles) { toast('当前环境不支持选择附件'); return; }
+  let paths = [];
+  try {
+    paths = await actx.pickFiles();
+  } catch (err) {
+    toast('选择附件失败：' + err.message);
+    return;
+  }
+  await addAttachments(paths);
+}
+
+/* ---------- 上下文引用面板（@ 工作区文件搜索） ---------- */
+
+const ctxPanel = {
+  open: false,
+  inlineStart: null, // 由输入 "@" 触发时记录 "@" 在输入框中的位置
+  query: '',
+  selected: 0,
+  files: [],
+  filesRoot: null,
+  loading: false,
+  results: [],
+};
+
+function ctxFilterFiles() {
+  const q = (ctxPanel.query || '').trim().toLowerCase();
+  let files = ctxPanel.files;
+  if (!q) return files.slice(0, 80);
+  const terms = q.split(/\s+/).filter(Boolean);
+  files = files.filter((rel) => {
+    const low = rel.toLowerCase();
+    return terms.every((t) => low.includes(t));
+  });
+  const score = (rel) => {
+    const low = rel.toLowerCase();
+    const base = low.split('/').pop();
+    let s = 0;
+    if (base === q) s += 100;
+    else if (base.startsWith(q)) s += 60;
+    else if (base.includes(q)) s += 40;
+    else if (low.startsWith(q)) s += 30;
+    else s += 10;
+    return s - (low.split('/').length - 1) * 2;
+  };
+  return files
+    .map((rel, idx) => ({ rel, idx, s: score(rel) }))
+    .sort((a, b) => b.s - a.s || a.idx - b.idx)
+    .slice(0, 80)
+    .map((x) => x.rel);
+}
+
+function renderContextList() {
+  const list = $('context-list');
+  if (!list) return;
+  const mode = $('context-search-mode');
+  if (mode) mode.textContent = ctxPanel.files.length ? ctxPanel.files.length + ' 个文件' : '';
+  const files = ctxFilterFiles();
+  ctxPanel.results = files;
+  if (ctxPanel.selected >= files.length) ctxPanel.selected = Math.max(0, files.length - 1);
+  list.innerHTML = '';
+  if (ctxPanel.loading && !ctxPanel.files.length) {
+    const empty = document.createElement('div');
+    empty.className = 'ctx-empty';
+    empty.textContent = '正在读取工作区文件…';
+    list.appendChild(empty);
+    return;
+  }
+  if (!files.length) {
+    const empty = document.createElement('div');
+    empty.className = 'ctx-empty';
+    empty.textContent = ctxPanel.query ? '没有匹配「' + ctxPanel.query + '」的文件' : '工作区暂无可引用文件';
+    list.appendChild(empty);
+    return;
+  }
+  files.forEach((rel, idx) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'ctx-item' + (idx === ctxPanel.selected ? ' selected' : '');
+    const slash = rel.lastIndexOf('/');
+    const name = slash >= 0 ? rel.slice(slash + 1) : rel;
+    const dir = slash >= 0 ? rel.slice(0, slash + 1) : '';
+    const ico = document.createElement('span');
+    ico.className = 'ctx-item-ico';
+    ico.innerHTML = FILE_ICON_SVG;
+    const nameEl = document.createElement('span');
+    nameEl.className = 'ctx-item-name';
+    nameEl.textContent = name;
+    const dirEl = document.createElement('span');
+    dirEl.className = 'ctx-item-dir';
+    dirEl.textContent = dir;
+    item.append(ico, nameEl, dirEl);
+    item.addEventListener('click', () => selectContextFile(rel));
+    item.addEventListener('mouseenter', () => {
+      if (ctxPanel.selected === idx) return;
+      ctxPanel.selected = idx;
+      list.querySelectorAll('.ctx-item').forEach((el, i) => el.classList.toggle('selected', i === idx));
+    });
+    list.appendChild(item);
+  });
+  const sel = list.querySelector('.ctx-item.selected');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+async function openContextPanel(opts) {
+  if (!state.workspace) { toast('工作区尚未就绪'); return; }
+  const inlineStart = opts && typeof opts.inlineStart === 'number' ? opts.inlineStart : null;
+  ctxPanel.open = true;
+  ctxPanel.inlineStart = inlineStart;
+  ctxPanel.query = '';
+  ctxPanel.selected = 0;
+  const panel = $('context-panel');
+  const search = $('context-search');
+  panel.classList.remove('hidden');
+  $('btn-at').classList.add('active');
+  search.value = '';
+  const root = state.workspace;
+  if (ctxPanel.filesRoot !== root) { ctxPanel.files = []; ctxPanel.filesRoot = root; }
+  ctxPanel.loading = true;
+  renderContextList();
+  if (inlineStart == null) search.focus();
+  try {
+    const files = await actx.listWorkspaceFiles(root);
+    if (ctxPanel.filesRoot !== root) return;
+    ctxPanel.files = Array.isArray(files) ? files : [];
+  } catch {
+    if (ctxPanel.filesRoot === root) ctxPanel.files = [];
+  } finally {
+    if (ctxPanel.filesRoot === root) ctxPanel.loading = false;
+  }
+  if (ctxPanel.open && ctxPanel.filesRoot === root) renderContextList();
+}
+
+function closeContextPanel() {
+  if (!ctxPanel.open) return;
+  ctxPanel.open = false;
+  ctxPanel.inlineStart = null;
+  const panel = $('context-panel');
+  if (panel) panel.classList.add('hidden');
+  const btn = $('btn-at');
+  if (btn) btn.classList.remove('active');
+}
+
+function moveContextSel(delta) {
+  const n = ctxPanel.results.length;
+  if (!n) return;
+  ctxPanel.selected = (ctxPanel.selected + delta + n) % n;
+  const list = $('context-list');
+  list.querySelectorAll('.ctx-item').forEach((el, i) => el.classList.toggle('selected', i === ctxPanel.selected));
+  const sel = list.querySelector('.ctx-item.selected');
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+function pickContextSelection() {
+  const rel = ctxPanel.results[ctxPanel.selected];
+  if (!rel) return false;
+  selectContextFile(rel);
+  return true;
+}
+
+function selectContextFile(rel) {
+  if (!rel) return;
+  const existing = state.references.find((r) => r.rel === rel);
+  if (!existing) {
+    state.references.push({
+      id: nextCtxId(),
+      rel,
+      path: joinWorkspacePath(state.workspace, rel),
+      name: rel.split('/').pop() || rel,
+    });
+    renderComposerChips();
+  } else {
+    toast('已在引用列表中：' + rel);
+  }
+  // 内联 "@" 触发：把输入框中已键入的 "@query" 删掉，改由标签承载。
+  if (ctxPanel.inlineStart != null) {
+    const input = $('prompt-input');
+    const v = input.value;
+    let end = ctxPanel.inlineStart + 1;
+    while (end < v.length && !/\s/.test(v[end])) end += 1;
+    input.value = v.slice(0, ctxPanel.inlineStart) + v.slice(end);
+    const pos = ctxPanel.inlineStart;
+    input.setSelectionRange(pos, pos);
+    autoResize();
+  }
+  closeContextPanel();
+  $('prompt-input').focus();
+}
+
+function bindContextControls() {
+  $('btn-attach').addEventListener('click', pickAttachments);
+  $('btn-at').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (ctxPanel.open) closeContextPanel();
+    else openContextPanel();
+  });
+  const search = $('context-search');
+  search.addEventListener('input', () => {
+    ctxPanel.query = search.value;
+    ctxPanel.selected = 0;
+    renderContextList();
+  });
+  search.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveContextSel(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); moveContextSel(-1); }
+    else if (e.key === 'Enter') { e.preventDefault(); pickContextSelection(); }
+    else if (e.key === 'Escape') { e.preventDefault(); closeContextPanel(); $('prompt-input').focus(); }
+  });
+  document.addEventListener('mousedown', (e) => {
+    if (!ctxPanel.open) return;
+    const target = e.target;
+    if (target && target.closest && (target.closest('#context-panel') || target.closest('#btn-at'))) return;
+    closeContextPanel();
+  });
+
+  // 拖拽文件到输入框直接添加为附件。
+  const composer = $('composer');
+  let dragDepth = 0;
+  const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+  composer.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    composer.classList.add('dragging');
+  });
+  composer.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  composer.addEventListener('dragleave', () => {
+    if (dragDepth <= 0) return;
+    dragDepth -= 1;
+    if (dragDepth === 0) composer.classList.remove('dragging');
+  });
+  composer.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    composer.classList.remove('dragging');
+    const files = Array.from(e.dataTransfer.files || []);
+    const paths = files
+      .map((f) => (actx.filePathOf ? actx.filePathOf(f) : (f.path || '')))
+      .filter(Boolean);
+    if (!paths.length) { toast('无法获取拖入文件的路径'); return; }
+    addAttachments(paths);
+  });
+  window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener('drop', (e) => { if (hasFiles(e)) e.preventDefault(); });
+}
+
 function autoResize() {
   const input = $('prompt-input');
   input.style.height = 'auto';
@@ -1784,16 +2263,48 @@ function autoResize() {
 function bindComposer() {
   const input = $('prompt-input');
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (ctxPanel.open && !e.isComposing) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); moveContextSel(1); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); moveContextSel(-1); return; }
+      if (e.key === 'Tab' && ctxPanel.results.length) { e.preventDefault(); pickContextSelection(); return; }
+      if (e.key === 'Escape') { e.preventDefault(); closeContextPanel(); return; }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (ctxPanel.results.length) { pickContextSelection(); return; }
+        closeContextPanel();
+        handleSend();
+        return;
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       handleSend();
     }
   });
-  input.addEventListener('input', autoResize);
+  input.addEventListener('input', () => {
+    autoResize();
+    if (ctxPanel.open && ctxPanel.inlineStart != null) {
+      const caret = input.selectionStart;
+      if (caret <= ctxPanel.inlineStart) { closeContextPanel(); return; }
+      const before = input.value.slice(ctxPanel.inlineStart + 1, caret);
+      if (/\s/.test(before)) { closeContextPanel(); return; }
+      ctxPanel.query = before;
+      ctxPanel.selected = 0;
+      $('context-search').value = before;
+      renderContextList();
+      return;
+    }
+    if (!ctxPanel.open) {
+      const caret = input.selectionStart;
+      if (caret > 0 && input.value[caret - 1] === '@') {
+        const prev = caret > 1 ? input.value[caret - 2] : '';
+        if (!prev || /\s/.test(prev)) openContextPanel({ inlineStart: caret - 1 });
+      }
+    }
+  });
   $('btn-send').addEventListener('click', () => (state.busy ? handleStop() : handleSend()));
   $('token-ring').addEventListener('click', handleCompactClick);
-  $('btn-attach').addEventListener('click', () => toast('附件功能即将上线'));
-  $('btn-at').addEventListener('click', () => toast('上下文引用功能即将上线'));
+  bindContextControls();
   $('btn-mic').addEventListener('click', () => toast('语音输入即将上线'));
   // 审批策略与沙箱已移入「模型管理」弹窗（按供应商配置，存 providers.json）。
 }
@@ -2004,6 +2515,7 @@ async function init() {
     const info = await actx.getInfo();
     state.repoRoot = info.repoRoot;
     state.workspace = info.repoRoot;
+    state.platform = info.platform || '';
     const initRes = await actx.rpc.request('initialize', {
       clientInfo: { name: 'actx_electron', title: 'ACTX Electron', version: '0.1.0' },
     });

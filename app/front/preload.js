@@ -2,7 +2,7 @@
 // contextIsolation: true, nodeIntegration: false — renderer never touches node.
 'use strict';
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('actx', {
   // App metadata (repo root used as conversation cwd, binary path, platform).
@@ -11,6 +11,16 @@ contextBridge.exposeInMainWorld('actx', {
   // Native directory picker; resolves to a path string or null on cancel.
   // 系统目录选择框；取消时返回 null。
   pickDirectory: () => ipcRenderer.invoke('dialog:pick-directory'),
+
+  // Composer attachments & "@" context references.
+  // 输入框附件（+）与上下文引用（@）：选择文件、读取元数据/内容、列出工作区文件。
+  pickFiles: () => ipcRenderer.invoke('dialog:pick-files'),
+  filePathOf: (file) => {
+    try { return webUtils.getPathForFile(file) || ''; } catch { return ''; }
+  },
+  inspectFile: (filePath) => ipcRenderer.invoke('file:inspect', filePath),
+  readContextFile: (filePath) => ipcRenderer.invoke('file:read-context', filePath),
+  listWorkspaceFiles: (root) => ipcRenderer.invoke('workspace:list-files', root),
 
   // Per-conversation message archive persisted as JSONL under ~/.ACTX/front/messages.
   // 按会话存的消息存档（JSONL，位于 ~/.ACTX/front/messages）。

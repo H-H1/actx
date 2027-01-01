@@ -238,6 +238,18 @@
     </div>
 
     <div id="composer">
+      <!-- 待发送的附件 / 上下文引用标签（由 app.js 动态渲染） -->
+      <div id="composer-chips" class="composer-chips hidden"></div>
+      <!-- 上下文引用选择面板：@ 按钮或输入 @ 触发，搜索并选择工作区文件 -->
+      <div id="context-panel" class="context-panel hidden">
+        <div class="context-search-wrap">
+          <svg class="context-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <input id="context-search" type="text" placeholder="搜索工作区文件…" autocomplete="off" spellcheck="false">
+          <span class="context-search-mode" id="context-search-mode"></span>
+        </div>
+        <div id="context-list" class="context-list"></div>
+        <div class="context-foot"><span>↑↓ 选择</span><span>Enter 添加</span><span>Esc 关闭</span></div>
+      </div>
       <textarea id="prompt-input" rows="3" placeholder="长按鼠标语音输入文字"></textarea>
       <div class="composer-row">
         <button class="icon-btn" id="btn-attach" title="附件">

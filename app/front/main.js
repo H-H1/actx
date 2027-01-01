@@ -330,6 +330,151 @@ ipcMain.handle('dialog:pick-directory', async () => {
   return result.filePaths[0];
 });
 
+/* ---------------- attachments & context references ---------------- */
+// Native multi-file picker for the composer "+" attachment button.
+// 输入框「+」附件的原生多选文件对话框。
+ipcMain.handle('dialog:pick-files', async () => {
+  if (!win) return [];
+  const result = await dialog.showOpenDialog(win, {
+    title: '选择附件',
+    properties: ['openFile', 'multiSelections'],
+  });
+  if (result.canceled) return [];
+  return result.filePaths || [];
+});
+
+const CONTEXT_TEXT_LIMIT = 128 * 1024;          // 文本内联上限 128KB
+const CONTEXT_IMAGE_PREVIEW_LIMIT = 2 * 1024 * 1024; // 图片缩略图读取上限 2MB
+const WORKSPACE_LIST_LIMIT = 1200;              // @ 引用候选文件上限
+const WORKSPACE_LIST_MAX_DEPTH = 8;
+const WORKSPACE_SKIP_DIRS = new Set([
+  'node_modules', 'dist', 'build', 'release', 'target', 'vendor',
+  'coverage', '.next', '.nuxt', '.cache', '__pycache__',
+]);
+const IMAGE_MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp', '.svg': 'image/svg+xml',
+};
+
+function contextFileMeta(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return { ok: false, error: '无效的文件路径' };
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  if (!st.isFile()) return { ok: false, error: '不是普通文件' };
+  return {
+    ok: true, path: filePath, name: path.basename(filePath),
+    ext: path.extname(filePath).toLowerCase(), size: st.size,
+  };
+}
+
+// Peek the first 4KB to tell text from binary (NUL byte); images go by extension.
+// 读取前 4KB 按 NUL 字节区分文本/二进制；图片按扩展名识别。
+function contextFileKind(filePath, ext, size) {
+  if (IMAGE_MIME[ext]) return 'image';
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(size, 4096));
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (buf.subarray(0, n).includes(0)) return 'binary';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return 'binary';
+  }
+  return 'text';
+}
+
+// Lightweight metadata for composer chips (plus a data-url thumbnail for images).
+// 输入框附件标签所需的轻量元数据（图片附带 data-url 缩略图）。
+ipcMain.handle('file:inspect', (_event, filePath) => {
+  const meta = contextFileMeta(filePath);
+  if (!meta.ok) return meta;
+  const kind = contextFileKind(meta.path, meta.ext, meta.size);
+  const out = { ...meta, kind };
+  if (kind === 'image' && meta.size <= CONTEXT_IMAGE_PREVIEW_LIMIT) {
+    try {
+      const mime = IMAGE_MIME[meta.ext] || 'image/png';
+      out.dataUrl = 'data:' + mime + ';base64,' + fs.readFileSync(meta.path).toString('base64');
+    } catch {
+      // preview is best-effort
+    }
+  }
+  return out;
+});
+
+// Read text content right before sending so edits on disk are picked up.
+// 发送前读取文件文本内容，保证拿到磁盘上的最新版本。
+ipcMain.handle('file:read-context', (_event, filePath) => {
+  const meta = contextFileMeta(filePath);
+  if (!meta.ok) return meta;
+  const kind = contextFileKind(meta.path, meta.ext, meta.size);
+  const out = { ...meta, kind };
+  if (kind !== 'text') return out;
+  try {
+    const fd = fs.openSync(meta.path, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(meta.size, CONTEXT_TEXT_LIMIT));
+      let off = 0;
+      while (off < buf.length) {
+        const n = fs.readSync(fd, buf, off, buf.length - off, off);
+        if (n <= 0) break;
+        off += n;
+      }
+      out.content = buf.subarray(0, off).toString('utf8');
+      out.truncated = meta.size > off;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  return out;
+});
+
+// List files under the workspace for the "@" context-reference picker.
+// 为「@」上下文引用选择器列出工作区内的文件（跳过依赖/构建目录）。
+ipcMain.handle('workspace:list-files', (_event, root) => {
+  if (typeof root !== 'string' || !root) return [];
+  const base = path.resolve(root);
+  try {
+    if (!fs.statSync(base).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+  const out = [];
+  const queue = [{ dir: base, rel: '', depth: 0 }];
+  while (queue.length && out.length < WORKSPACE_LIST_LIMIT) {
+    const { dir, rel, depth } = queue.shift();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (out.length >= WORKSPACE_LIST_LIMIT) break;
+      const name = ent.name;
+      const childRel = rel ? rel + '/' + name : name;
+      if (ent.isDirectory()) {
+        if (depth + 1 > WORKSPACE_LIST_MAX_DEPTH) continue;
+        if (name.startsWith('.') || WORKSPACE_SKIP_DIRS.has(name)) continue;
+        queue.push({ dir: path.join(dir, name), rel: childRel, depth: depth + 1 });
+      } else if (ent.isFile()) {
+        out.push(childRel);
+      }
+    }
+  }
+  out.sort((a, b) => a.localeCompare(b));
+  return out;
+});
+
 ipcMain.on('window:minimize', () => {
   if (win) win.minimize();
 });
