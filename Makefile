@@ -60,7 +60,14 @@ linux-prepare:
 	@test -f $(ELECTRON_LINUX_ZIP) || curl -fL --retry 3 -o $(ELECTRON_LINUX_ZIP) https://npmmirror.com/mirrors/electron/v$(ELECTRON_VERSION)/electron-v$(ELECTRON_VERSION)-linux-x64.zip
 	rm -rf $(ELECTRON_LINUX_DIR)
 	mkdir -p $(ELECTRON_LINUX_DIR)
-	tar -xf $(ELECTRON_LINUX_ZIP) -C $(ELECTRON_LINUX_DIR)
+	@# Git Bash 下 GNU tar 1.35 不支持 zip，改用 unzip / bsdtar / PowerShell 解压
+	@if command -v unzip >/dev/null 2>&1; then \
+		unzip -q -o $(ELECTRON_LINUX_ZIP) -d $(ELECTRON_LINUX_DIR); \
+	elif command -v bsdtar >/dev/null 2>&1; then \
+		bsdtar -xf $(ELECTRON_LINUX_ZIP) -C $(ELECTRON_LINUX_DIR); \
+	else \
+		powershell -NoProfile -Command "Expand-Archive -Path '$(ELECTRON_LINUX_ZIP)' -DestinationPath '$(ELECTRON_LINUX_DIR)' -Force"; \
+	fi
 
 front-linux: linux-prepare
 	cd $(FRONT_DIR) && pnpm install && pnpm exec electron-builder --linux --dir -c.electronDist=release/electron-dist-linux

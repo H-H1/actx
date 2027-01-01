@@ -3,6 +3,26 @@
 本目录是一个无框架（原生 HTML/CSS/JS）的 Electron 桌面应用，作为本仓库 Go 项目 actx 的
 `actx app-server`（JSON-RPC over stdio）前端。现代深色主题、无边框窗口、左右分栏布局。
 
+## 界面预览
+
+| 对话、附件与上下文标签 | @ 上下文引用（工作区文件搜索） |
+| --- | --- |
+| ![桌面端对话](../../docs/screenshots/desktop-chat.png) | ![上下文引用](../../docs/screenshots/desktop-context.png) |
+
+| 命令执行审批卡片 | 外观设置 |
+| --- | --- |
+| ![审批卡片](../../docs/screenshots/desktop-approval.png) | ![外观设置](../../docs/screenshots/desktop-settings.png) |
+
+## 功能
+
+- 对话渲染：Markdown、思考过程折叠、命令执行 / 文件变更 / 工具调用卡片
+- 审批卡片：`execCommandApproval` / `applyPatchApproval` 允许 / 拒绝
+- 附件（+）：原生多选或拖入文件，输入框上方显示可移除标签；发送时文本文件内容以
+  `<context>` 代码块附在消息之后（单文件上限 128KB，图片/二进制仅附路径）
+- 上下文引用（@）：点击 @ 按钮或在输入框键入 `@` 打开工作区文件搜索面板，支持关键词筛选与键盘选择
+- 上下文用量：token 用量圆环展示占用，点击圆环触发手动上下文压缩
+- 多工作区、最近会话、模型管理与外观设置（明暗模式、强调色、字体、字号）
+
 ## 运行步骤
 
 ```powershell
@@ -81,10 +101,6 @@ $env:ACTX_BIN = "D:\some\other\actx.exe"; npm run start
 
 - 插件 Tab：仅高亮切换 + 空内容占位面板。
 - 「需要我」「搜索」：toast 占位。
-- 附件（+）：原生多选文件或拖入文件，输入框上方显示可移除标签；发送时文本文件内容以
-  `<context>` 代码块附在消息之后（单文件上限 128KB，图片/二进制仅附路径）。
-- 上下文引用（@）：点击 @ 按钮或在输入框键入 `@` 打开工作区文件搜索面板，支持键盘选择；
-  引用文件与附件一起注入上下文。
 - 麦克风：toast 占位。
 - 自动审批下拉：仅 UI 状态，不改变服务端审批策略。
 - 模型下拉：数据来自 `model/list`，选中仅显示用。

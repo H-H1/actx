@@ -1,9 +1,24 @@
 # ACTX CLI
 
-ACTX 是一个在本地运行的开源编程代理（coding agent）CLI，由 OpenAI Codex 的 Go 移植版改造而来。它可以执行命令、修改文件，并协助完成软件开发任务。支持通过 DeepSeek / OpenAI 等 Chat Completions 兼容 API 进行对话与工具调用。
+ACTX 是一个在本地运行的开源编程代理（coding agent），提供 CLI（TUI）与 Electron 桌面端两种形态，由 OpenAI Codex 的 Go 移植版改造而来。它可以执行命令、修改文件，并协助完成软件开发任务。支持通过 DeepSeek / OpenAI 等 Chat Completions 兼容 API 进行对话与工具调用。
+
+## 界面预览
+
+桌面端（Electron）内置多工作区、附件与上下文引用、审批卡片、token 用量圆环与外观设置：
+
+| 对话、附件与上下文标签 | @ 上下文引用（工作区文件搜索） |
+| --- | --- |
+| ![桌面端对话](docs/screenshots/desktop-chat.png) | ![上下文引用](docs/screenshots/desktop-context.png) |
+
+| 命令执行审批卡片 | 外观设置（明暗 / 主题 / 字体） |
+| --- | --- |
+| ![审批卡片](docs/screenshots/desktop-approval.png) | ![外观设置](docs/screenshots/desktop-settings.png) |
 
 ## 功能特性
 
+- **桌面端 (Electron)**：原生 HTML/CSS/JS 深色无边框窗口，多工作区与最近会话、模型管理、审批卡片、明暗模式与强调色切换
+- **附件与上下文引用**：输入框支持 `+` 选择或拖入文件、`@` 搜索并引用工作区文件，发送时自动把文件内容注入上下文（文本单文件上限 128KB）
+- **上下文管理**：token 用量圆环实时展示上下文占用，支持手动 / 自动上下文压缩与会话分叉
 - **交互式对话 (TUI)**：基于 Bubble Tea 的终端界面，支持流式输出、审批请求、斜杠命令
 - **非交互式执行**：`actx exec "prompt"` 单轮执行并输出结果
 - **工具调用**：内置 `shell`（执行命令）、`apply_patch`（修改文件）、`web_search`（网络搜索）
@@ -17,6 +32,7 @@ ACTX 是一个在本地运行的开源编程代理（coding agent）CLI，由 Op
 ## 环境要求
 
 - Go 1.26+
+- Node.js 18+ 与 pnpm（仅桌面端需要）
 - Windows / macOS / Linux
 
 ## 快速开始
@@ -69,6 +85,17 @@ go build -o actx.exe ./cmd/actx/
 ./actx.exe --sandbox read-only exec "..."   # 只读沙箱模式
 ./actx.exe --json exec "say hi"             # JSON 事件输出
 ```
+
+### 5. 桌面端（Electron）
+
+```bash
+cd app/front
+pnpm install
+pnpm start
+```
+
+`pnpm start` 会先增量编译 `actx.exe`，再启动桌面端并自动拉起 `actx.exe app-server` 子进程。
+发布版本可直接使用 `make front-installer` 生成的 Windows 安装包，或 `make front-zip` 生成的免安装便携包（见「发布构建」）。
 
 ## 命令
 
@@ -137,7 +164,28 @@ internal/
   sandbox/          沙箱类型与平台实现
   tools/            工具注册表、执行器、输出与错误
   tui/              Bubble Tea 终端界面
+app/front/          Electron 桌面端（主进程、preload、renderer 原生前端）
+scripts/            Linux .deb / AppImage 打包脚本
+docs/screenshots/   README 界面截图
 ```
+
+## 发布构建
+
+桌面端版本号取自 `app/front/package.json` 的 `version`，全部产物输出到 `app/front/release/`：
+
+| 目标 | 平台 | 产物 | 说明 |
+| --- | --- | --- | --- |
+| `make front-installer` | Windows | `ACTX Setup <version>.exe` | NSIS 安装包，内含 `actx.exe` 后端与 skills |
+| `make front-zip` | Windows | `ACTX-portable.zip` | 免安装便携包（压缩 `win-unpacked/`） |
+| `make front-linux-installer` | Linux | `linux-unpacked/`、`actx-front_<version>_amd64.deb` | 可在 Windows 上交叉构建：交叉编译 `actx-linux`，准备 Linux 版 Electron 后用纯 Node 脚本生成 deb |
+| `make front-appimage` | Linux | `ACTX-<version>.AppImage` | 需先启动 Docker Desktop（Ubuntu 容器内用 mksquashfs 打包），依赖 `front-linux` |
+| `make front-all` | Windows + Linux | 以上全部 | 一次构建全部产物 |
+
+说明：
+
+- 首次构建 Linux 包会从 npmmirror 下载 Electron Linux 发行包并缓存于 `app/front/release/`，解压需要 `unzip` / `bsdtar` 或 PowerShell。
+- `make clean` 会删除整个 `app/front/release/`（含 Electron 缓存与已有产物），非必要不要执行。
+- macOS 包需在 macOS 主机上构建：先准备 `actx-darwin`（`GOOS=darwin GOARCH=arm64 go build -o actx-darwin ./cmd/actx`），再在 `app/front` 下执行 `pnpm exec electron-builder --mac`；正式发布需要 Apple Developer ID 签名与公证。
 
 ## 开发
 
