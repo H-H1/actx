@@ -229,17 +229,78 @@ ipcMain.handle('msg:append', (_event, id, html, tokens) => {
   fs.appendFileSync(file, line, 'utf8');
   // Each line is a complete snapshot, so when the file grows past the
   // threshold the latest line alone is sufficient: rewrite atomically via
-  // a temp file + rename.
+  // a temp file + rename. A leading compact pointer line is kept so the
+  // new conversation stays traceable back to its predecessor.
   // 每行都是完整快照，文件超过阈值后只保留最新一行即可：临时文件 + 重命名
-  // 原子替换。
+  // 原子替换。文件首行的压缩指针行会保留，使新会话仍可追溯回旧会话。
   try {
     if (fs.statSync(file).size > MSG_COMPACT_BYTES) {
+      let head = '';
+      try {
+        const raw = fs.readFileSync(file, 'utf8');
+        const first = raw.split('\n')[0].trim();
+        if (first) {
+          const rec0 = JSON.parse(first);
+          if (rec0 && rec0.type === 'compact') head = first + '\n';
+        }
+      } catch {
+        // ignore malformed head
+      }
       const tmp = file + '.tmp';
-      fs.writeFileSync(tmp, line, 'utf8');
+      fs.writeFileSync(tmp, head + line, 'utf8');
       fs.renameSync(tmp, file);
     }
   } catch {
     // compaction is best-effort
+  }
+});
+
+// Fork a conversation's message archive during context compaction: the new
+// file starts with a pointer line back to the old conversation, followed by
+// the full rendered snapshot (old history + compact notice); the old file
+// gets a final snapshot plus a superseded pointer forward to the new one.
+// 压缩时派生会话消息存档：新文件首行是指回旧会话的指针，随后是完整渲染
+// 快照（旧历史 + 压缩提示）；旧文件追加最后一次快照和指向新会话的
+// superseded 指针。两边指针同时记录前端 JSONL 与后端 rollout 的 id 与路径。
+ipcMain.handle('msg:fork', (_event, oldId, newId, oldHtml, newHtml, oldTokens, newTokens) => {
+  const oldFile = msgFilePath(oldId);
+  const newFile = msgFilePath(newId);
+  if (oldFile === newFile) return;
+  fs.mkdirSync(messagesDir, { recursive: true });
+  const now = Date.now();
+  const rolloutDir = path.join(os.homedir(), '.ACTX', 'rollouts');
+  const tok = (t) => (t && typeof t === 'object'
+    ? { input: t.input || 0, output: t.output || 0 }
+    : undefined);
+  if (typeof oldHtml === 'string') {
+    const snap = { ts: now, html: oldHtml };
+    if (tok(oldTokens)) snap.tokens = tok(oldTokens);
+    const next = {
+      type: 'superseded',
+      ts: now,
+      next: {
+        id: newId,
+        messages: newFile,
+        rollout: path.join(rolloutDir, newId + '.json'),
+      },
+    };
+    fs.appendFileSync(oldFile, JSON.stringify(snap) + '\n' + JSON.stringify(next) + '\n', 'utf8');
+  }
+  if (typeof newHtml === 'string') {
+    const prev = {
+      type: 'compact',
+      ts: now,
+      prev: {
+        id: oldId,
+        messages: oldFile,
+        rollout: path.join(rolloutDir, oldId + '.json'),
+      },
+    };
+    const snap = { ts: now, html: newHtml };
+    if (tok(newTokens)) snap.tokens = tok(newTokens);
+    const tmp = newFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(prev) + '\n' + JSON.stringify(snap) + '\n', 'utf8');
+    fs.renameSync(tmp, newFile);
   }
 });
 

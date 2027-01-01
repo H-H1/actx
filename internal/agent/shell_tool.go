@@ -91,11 +91,184 @@ func (f *flexibleStringSlice) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// parseShellArgs decodes the raw shell arguments. When strict JSON decoding
+// fails, it attempts a narrow repair for the common model mistake of emitting
+// an unquoted bare command value, e.g. {"command": Get-Location}. The original
+// strict error is returned when repair is not applicable.
+// parseShellArgs 解析 shell 原始参数。严格 JSON 解码失败时，仅对常见错误
+// 做收窄修复——模型把命令写成未加引号的裸文本，例如 {"command": Get-Location}。
+// 不适用修复时返回原始严格解析错误。
+func parseShellArgs(raw string) (shellArgs, error) {
+	var args shellArgs
+	err := json.Unmarshal([]byte(raw), &args)
+	if err == nil {
+		return args, nil
+	}
+	repaired, ok := repairBareCommandJSON(raw)
+	if !ok {
+		return shellArgs{}, err
+	}
+	if rerr := json.Unmarshal([]byte(repaired), &args); rerr != nil {
+		return shellArgs{}, err
+	}
+	return args, nil
+}
+
+// repairBareCommandJSON rewrites a complete JSON object whose top-level
+// "command" value is unquoted raw text into valid JSON by encoding that text
+// as a JSON string. Known trailing members (cwd, timeout_ms, env) are kept.
+// Truncated input, malformed arrays/objects, or any shape it cannot prove safe
+// returns ok=false so the caller surfaces the original error.
+// repairBareCommandJSON 把顶层 "command" 值为未加引号裸文本的完整 JSON 对象
+// 重写为合法 JSON（将裸文本按 JSON 字符串编码），保留 cwd/timeout_ms/env 等
+// 已知尾随字段。截断输入、畸形数组/对象或无法判定安全的形态返回 ok=false，
+// 让调用方呈现原始错误。
+func repairBareCommandJSON(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return "", false
+	}
+	start, ok := findTopLevelValueStart(s, "command")
+	if !ok || start >= len(s)-1 {
+		return "", false
+	}
+	// A quoted string, array/object, or other JSON value start is not the
+	// bare-text shape we repair; let the strict error surface instead.
+	// 以引号、数组/对象等合法 JSON 值起点开头的不属于要修复的裸文本形态，
+	// 直接保留严格解析错误。
+	switch s[start] {
+	case '"', '[', '{', '}', ',', ':', ']':
+		return "", false
+	}
+	prefix := s[:start]
+	// Keys before "command" must already form a valid object when closed.
+	// "command" 之前的键在补全闭合后必须本身是合法对象。
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(prefix+`""}`), &probe); err != nil {
+		return "", false
+	}
+	end := len(s) - 1
+	suffix := ""
+	cut, found, reject := splitTrailingShellFields(s, start, end)
+	if reject {
+		return "", false
+	}
+	if found {
+		end = cut
+		suffix = s[cut : len(s)-1]
+	}
+	cmd := strings.TrimSpace(s[start:end])
+	if cmd == "" {
+		return "", false
+	}
+	encoded, err := json.Marshal(cmd)
+	if err != nil {
+		return "", false
+	}
+	repaired := prefix + string(encoded) + suffix + "}"
+	var check shellArgs
+	if err := json.Unmarshal([]byte(repaired), &check); err != nil || len(check.Command) == 0 {
+		return "", false
+	}
+	return repaired, true
+}
+
+// splitTrailingShellFields finds the comma that separates the bare command
+// from valid trailing shell fields (cwd, timeout_ms, env). It returns the
+// comma index and found=true only when the suffix after it parses as a JSON
+// object containing exclusively those known fields. A suffix that parses as a
+// JSON object with unknown keys reports reject=true so the caller declines
+// repair instead of swallowing those fields into the command.
+// splitTrailingShellFields 找到裸命令与合法尾随 shell 字段之间的逗号索引；
+// 仅当其后缀可解析为只含已知字段（cwd/timeout_ms/env）的 JSON 对象时返回
+// found=true。若后缀可解析但含未知键，则返回 reject=true，让调用方放弃修复
+// 而不是把那些字段吞进命令。
+func splitTrailingShellFields(s string, start, end int) (cut int, found bool, reject bool) {
+	for i := start; i < end; i++ {
+		if s[i] != ',' {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte("{"+s[i+1:end]+"}"), &fields); err != nil {
+			continue
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		for key := range fields {
+			switch key {
+			case "cwd", "timeout_ms", "env":
+			default:
+				return 0, false, true
+			}
+		}
+		return i, true, false
+	}
+	return 0, false, false
+}
+
+// findTopLevelValueStart returns the index just past the colon (and following
+// whitespace) of a top-level key in s, scanning JSON string literals and
+// nesting so keys inside nested values are ignored.
+// findTopLevelValueStart 返回 s 中顶层键冒号之后（跳过空白）的下标，扫描时
+// 跳过字符串字面量与嵌套结构，忽略嵌套值里的同名键。
+func findTopLevelValueStart(s, key string) (int, bool) {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			begin := i
+			i++
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					break
+				}
+				i++
+			}
+			if i >= len(s) || depth != 1 {
+				continue
+			}
+			literal := s[begin : i+1]
+			j := i + 1
+			for j < len(s) && isJSONSpace(s[j]) {
+				j++
+			}
+			if j >= len(s) || s[j] != ':' {
+				continue
+			}
+			var decoded string
+			if err := json.Unmarshal([]byte(literal), &decoded); err != nil || decoded != key {
+				continue
+			}
+			j++
+			for j < len(s) && isJSONSpace(s[j]) {
+				j++
+			}
+			return j, true
+		}
+	}
+	return 0, false
+}
+
+// isJSONSpace reports whether b is JSON whitespace.
+// isJSONSpace 判断 b 是否为 JSON 空白字符。
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 // Handle executes the shell command and returns the output.
 // Handle 执行 shell 命令并返回输出。
 func (t *ShellTool) Handle(ctx context.Context, inv tools.ToolInvocation) (tools.ToolOutput, error) {
-	var args shellArgs
-	if err := json.Unmarshal([]byte(inv.Arguments), &args); err != nil {
+	args, err := parseShellArgs(inv.Arguments)
+	if err != nil {
 		return nil, tools.NewRespondToModelError(fmt.Sprintf(
 			"invalid JSON arguments: %v. "+
 				"command must be a quoted string or array of strings, e.g. "+
@@ -198,7 +371,7 @@ func (t *ShellTool) Handle(ctx context.Context, inv tools.ToolInvocation) (tools
 	cmd.Stderr = &stderr
 
 	start := time.Now()
-	err := cmd.Run()
+	err = cmd.Run()
 	duration := time.Since(start).Milliseconds()
 
 	exitCode := 0
@@ -505,23 +678,23 @@ var writeCommands = map[string]bool{
 	"diskpart": true,
 	// Registry / environment mutations leave the workspace by definition.
 	// 注册表/环境变量修改天然在工作区之外。
-	"reg":  true,
+	"reg":     true,
 	"regedit": true,
-	"setx": true,
+	"setx":    true,
 	// PowerShell cmdlets that write.
-	"set-content":     true,
-	"out-file":        true,
-	"add-content":     true,
-	"clear-content":   true,
-	"remove-item":     true,
-	"new-item":        true,
-	"copy-item":       true,
-	"move-item":       true,
-	"rename-item":     true,
-	"export-csv":      true,
-	"export-clixml":   true,
+	"set-content":       true,
+	"out-file":          true,
+	"add-content":       true,
+	"clear-content":     true,
+	"remove-item":       true,
+	"new-item":          true,
+	"copy-item":         true,
+	"move-item":         true,
+	"rename-item":       true,
+	"export-csv":        true,
+	"export-clixml":     true,
 	"export-formatdata": true,
-	"set-acl":         true,
+	"set-acl":           true,
 }
 
 // networkCommands is the set of command names whose primary purpose is
@@ -570,8 +743,8 @@ var networkMarkers = []string{
 // dynamicExecCommands 会把参数当代码执行，静态分析无法为它们背书。
 // 按写命令处理（fail closed）。
 var dynamicExecCommands = map[string]bool{
-	"iex":                true,
-	"invoke-expression":  true,
+	"iex":               true,
+	"invoke-expression": true,
 }
 
 // commandAnalysis is the sandbox-relevant summary of a shell command.

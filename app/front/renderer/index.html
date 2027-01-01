@@ -247,14 +247,15 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
         </button>
         <span class="composer-spacer"></span>
-        <!-- 上下文 token 用量圆环：满圈为生效的上下文窗口上限（随模型管理配置），数据来自 turn/tokenCount 通知；浮窗由自绘 .ui-tooltip 提供 -->
-        <div id="token-ring" class="token-ring hidden">
+        <!-- 上下文 token 用量圆环：满圈为生效的上下文窗口上限（随模型管理配置），数据来自 turn/tokenCount 通知；浮窗由自绘 .ui-tooltip 提供。默认显示用量文本，悬停时圈内切换为"压缩"，点击触发上下文压缩 -->
+        <button id="token-ring" class="token-ring hidden" type="button">
           <svg viewBox="0 0 72 72">
             <circle class="token-ring-bg" cx="36" cy="36" r="30"></circle>
             <circle class="token-ring-fg" id="token-ring-fg" cx="36" cy="36" r="30"></circle>
           </svg>
           <span id="token-ring-text">0</span>
-        </div>
+          <span id="token-ring-action" class="token-ring-action">压缩</span>
+        </button>
         <button id="model-btn" class="mini-select model-btn" title="选择模型">
           <span id="model-btn-label">加载中…</span><span class="model-caret">▾</span>
         </button>

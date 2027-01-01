@@ -1018,6 +1018,23 @@ type ThreadUnarchivedParams struct {
 	ThreadID string `json:"threadId"`
 }
 
+// ContextCompactedParams is used for context/compacted notifications. On
+// success NewConversationID carries the fresh thread id the frontend should
+// switch to; on failure Error describes why compaction did not happen.
+// ContextCompactedParams 用于 context/compacted 通知。成功时
+// NewConversationID 携带前端应切换到的新线程 id；失败时 Error 说明原因。
+type ContextCompactedParams struct {
+	// ConversationID is the conversation that was compacted.
+	// ConversationID 是被压缩的会话 id。
+	ConversationID string `json:"conversationId"`
+	// NewConversationID is the id of the new compacted conversation.
+	// NewConversationID 是新压缩会话的 id。
+	NewConversationID string `json:"newConversationId,omitempty"`
+	// Error is non-empty when compaction failed.
+	// Error 在压缩失败时非空。
+	Error string `json:"error,omitempty"`
+}
+
 // ThreadStatusChangedParams is used for thread/status/changed notifications.
 // ThreadStatusChangedParams 用于 thread/status/changed 通知。
 type ThreadStatusChangedParams struct {

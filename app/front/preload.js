@@ -17,6 +17,11 @@ contextBridge.exposeInMainWorld('actx', {
   messages: {
     read: (id) => ipcRenderer.invoke('msg:read', id),
     append: (id, html, tokens) => ipcRenderer.invoke('msg:append', id, html, tokens),
+    // Context compaction fork: writes pointer lines in both archives and
+    // seeds the new archive with the full rendered snapshot.
+    // 上下文压缩派生：在两个存档中写入指针行，并用完整渲染快照初始化新存档。
+    fork: (oldId, newId, oldHtml, newHtml, oldTokens, newTokens) =>
+      ipcRenderer.invoke('msg:fork', oldId, newId, oldHtml, newHtml, oldTokens, newTokens),
     delete: (id) => ipcRenderer.invoke('msg:delete', id),
   },
 

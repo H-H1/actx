@@ -159,6 +159,7 @@ const state = {
   workspaceName: null,  // active workspace name ('' = default repo root)
   conversationId: null, // active conversation
   busy: false,          // a turn is in progress
+  compacting: false,    // context compaction in flight (manual or auto)
   autoApprove: 'ask',   // UI-only approval mode state
   // Global conversation settings fed into newConversation; the workspace
   // entry's fields take precedence when set.
@@ -245,14 +246,35 @@ function showUiTooltip(anchor, text) {
   // 圆环贴近窗口底部，下方放不下时翻到上方显示。
   let top = r.bottom + gap;
   if (top + h > window.innerHeight - gap) top = Math.max(gap, r.top - gap - h);
-  // 靠右对齐锚点、防溢出窗口；过窄时回退贴左缘。
-  const left = Math.max(gap, Math.min(r.right - w, window.innerWidth - w - gap));
+  // 水平居中对齐锚点、防溢出窗口；过窄时回退贴左缘。
+  const left = Math.max(gap, Math.min(r.left + r.width / 2 - w / 2, window.innerWidth - w - gap));
   uiTooltipEl.style.top = (top / z) + 'px';
   uiTooltipEl.style.left = (left / z) + 'px';
 }
 
 function hideUiTooltip() {
   if (uiTooltipEl) uiTooltipEl.classList.add('hidden');
+}
+
+// 全站悬停浮窗：把原生 title 气泡统一替换为自绘圆角 .ui-tooltip。
+// 事件委托，动态生成的元素同样生效；首次悬停时把 title 搬到 data-tip，
+// 避免系统方角气泡同时出现。
+function bindGlobalTooltips() {
+  document.addEventListener('mouseover', (e) => {
+    const el = e.target && e.target.closest && e.target.closest('[title], [data-tip]');
+    if (!el) return;
+    if (el.hasAttribute('title')) {
+      el.dataset.tip = el.getAttribute('title');
+      el.removeAttribute('title');
+    }
+    if (el.dataset.tip) showUiTooltip(el, el.dataset.tip);
+  });
+  document.addEventListener('mouseout', (e) => {
+    const el = e.target && e.target.closest && e.target.closest('[data-tip]');
+    if (!el) return;
+    if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+    hideUiTooltip();
+  });
 }
 
 // 圆环数据持久化：按会话 id 存 localStorage；重启或切回会话后仍能显示。
@@ -351,6 +373,66 @@ function clearMessages() {
   state.itemEls.clear();
   state.tokens = { input: 0, output: 0 };
   updateTokenRing();
+}
+
+// 压缩状态：圆环本身是压缩按钮；压缩中禁用圆环，并在圈内显示"压缩中"。
+function setCompactingUI(compacting) {
+  const ring = $('token-ring');
+  if (!ring) return;
+  ring.disabled = compacting;
+  ring.classList.toggle('compacting', compacting);
+  const action = $('token-ring-action');
+  if (action) action.textContent = compacting ? '压缩中' : '压缩';
+}
+
+// 上下文压缩完成：同步切换会话 id 与各处映射，再异步写入 JSONL 指针与
+// 快照。id 必须在首个 await 之前切好，保证紧随其后的 turn/completed
+// 通知（已携带新 conversationId）仍能匹配并复位忙碌状态。
+function applyCompactedConversation(oldId, newId) {
+  if (!oldId || !newId || oldId === newId) return;
+  const oldHtml = $('messages').innerHTML;
+  const oldTokens = { input: state.tokens.input, output: state.tokens.output };
+  const newTokens = { input: 0, output: 0 };
+
+  state.conversationId = newId;
+  const wsList = loadWorkspaces();
+  let wsChanged = false;
+  wsList.forEach((w) => {
+    if (w.conversationId === oldId) { w.conversationId = newId; wsChanged = true; }
+  });
+  if (wsChanged) saveWorkspaces(wsList);
+  updateRecentId(oldId, newId);
+  if (!loadRecents().some((r) => r.id === newId)) {
+    touchRecent(newId, state.workspaceName || null);
+  }
+  state.tokens = newTokens;
+  updateTokenRing();
+  persistTokens(newId);
+
+  addSystemNote('上下文已压缩');
+  const newHtml = $('messages').innerHTML;
+  if (actx.messages && actx.messages.fork) {
+    // 旧存档追加最后快照 + superseded 指针；新存档首行 compact 指针 + 完整快照。
+    actx.messages.fork(oldId, newId, oldHtml, newHtml, oldTokens, newTokens).catch(() => {});
+  }
+  renderRecentList();
+  if (uiTooltipEl) uiTooltipEl.textContent = tokenRingTooltipText();
+}
+
+async function handleCompactClick() {
+  if (!state.ready) { toast('正在连接 app-server…'); return; }
+  if (state.compacting) return;
+  if (!state.conversationId) { toast('当前没有可压缩的上下文'); return; }
+  state.compacting = true;
+  setCompactingUI(true);
+  toast(state.busy ? '将在当前任务结束后压缩上下文…' : '正在压缩上下文…');
+  try {
+    await actx.rpc.request('context/compact', { conversationId: state.conversationId, legacy: true });
+  } catch (err) {
+    state.compacting = false;
+    setCompactingUI(false);
+    toast('压缩失败：' + err.message);
+  }
 }
 
 function setBusyUI(busy) {
@@ -645,6 +727,22 @@ function handleNotification(msg) {
         persistTokens(state.conversationId); // 重启/切回后圆环仍可见
       }
       break;
+    case 'context/compacted': {
+      // 上下文压缩完成：成功时切换到新会话 id 并迁移前端状态/存档；
+      // 失败时仅提示错误并恢复按键。
+      const oldId = params.conversationId;
+      if (oldId && state.conversationId && oldId !== state.conversationId) break;
+      state.compacting = false;
+      setCompactingUI(false);
+      if (params.error) {
+        toast('上下文压缩失败：' + params.error);
+        break;
+      }
+      if (oldId && params.newConversationId && oldId !== params.newConversationId) {
+        applyCompactedConversation(oldId, params.newConversationId);
+      }
+      break;
+    }
     case 'error':
       showErrorBar(params.message || '服务端错误');
       break;
@@ -705,6 +803,7 @@ async function createConversation() {
 }
 
 async function startNewTask() {
+  if (state.compacting) { toast('正在压缩上下文，请稍候'); return; }
   if (state.busy) { toast('请先停止当前任务'); return; }
   if (!state.ready) { toast('正在连接 app-server…'); return; }
   hideErrorBar();
@@ -722,6 +821,7 @@ async function startNewTask() {
 
 async function handleSend() {
   if (!state.ready) { toast('正在连接 app-server…'); return; }
+  if (state.compacting) { toast('正在压缩上下文，请稍候'); return; }
   if (state.busy) { toast('当前任务进行中，可点击停止按钮中断'); return; }
   const input = $('prompt-input');
   const text = input.value.trim();
@@ -1253,6 +1353,8 @@ function bindSidebar() {
     renderWorkspaceList('');
     startNewTask();
   });
+  // 底部状态栏的工作区标签：点击复用新建工作区弹窗。
+  $('workspace-label').addEventListener('click', openWsModal);
   bindWsMenu();
   $('ws-add').addEventListener('click', openWsModal);
   $('ws-close').addEventListener('click', closeWsModal);
@@ -1432,6 +1534,7 @@ function renderRecentList() {
 
 // 点按最近条目：工作区会话回到对应工作区；默认任务直接恢复其上下文。
 async function switchToRecent(id) {
+  if (state.compacting) { toast('正在压缩上下文，请稍候'); return; }
   if (state.busy) { toast('请先停止当前任务'); return; }
   const entry = loadRecents().find((r) => r.id === id);
   if (!entry || id === state.conversationId) return;
@@ -1479,6 +1582,7 @@ function renderWorkspaceList(selected) {
 }
 
 async function switchWorkspace(name) {
+  if (state.compacting) { renderWorkspaceList(state.workspaceName || ''); toast('正在压缩上下文，请稍候'); return; }
   if (state.busy) { renderWorkspaceList(state.workspaceName || ''); toast('请先停止当前任务'); return; }
   persistMessages();
   const ws = loadWorkspaces().find((w) => w.name === name) || null;
@@ -1687,6 +1791,7 @@ function bindComposer() {
   });
   input.addEventListener('input', autoResize);
   $('btn-send').addEventListener('click', () => (state.busy ? handleStop() : handleSend()));
+  $('token-ring').addEventListener('click', handleCompactClick);
   $('btn-attach').addEventListener('click', () => toast('附件功能即将上线'));
   $('btn-at').addEventListener('click', () => toast('上下文引用功能即将上线'));
   $('btn-mic').addEventListener('click', () => toast('语音输入即将上线'));
@@ -1891,6 +1996,7 @@ async function init() {
   const ring = $('token-ring');
   ring.addEventListener('mouseenter', () => showUiTooltip(ring, tokenRingTooltipText()));
   ring.addEventListener('mouseleave', hideUiTooltip);
+  bindGlobalTooltips(); // 其余 title 气泡统一成同款圆角浮窗
   actx.rpc.onNotification(handleNotification);
   actx.rpc.onExit(showConnBanner);
 

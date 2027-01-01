@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -289,6 +290,22 @@ func Spawn(args ACTXArgs) (*ACTX, error) {
 	// 在安装 rollout 钩子之前灌入恢复的历史（thread/resume），使持久化
 	// 条目进入上下文但不会被重复写入新的 rollout 文件。
 	for _, item := range args.History {
+		// The base system prompt is already installed by NewContextManager
+		// (and sent via Instructions at request time). Compacted rollouts
+		// written by older builds may carry a copy of it; drop that copy.
+		// Legacy summaries were stored as system messages: convert them to
+		// developer role so the model input serialization includes them.
+		// 基础系统提示词已由 NewContextManager 安装（并在请求时经
+		// Instructions 发送），旧版本压缩 rollout 携带的副本直接丢弃。
+		// 旧版摘要保存为 system 消息，这里转成 developer 角色，确保模型
+		// 输入序列化时会包含它。
+		if item.IsMessage() && item.Role == "system" {
+			if strings.HasPrefix(item.GetText(), "Previous conversation summary:") {
+				item.Role = "developer"
+			} else {
+				continue
+			}
+		}
 		session.context.Append(item)
 	}
 	// Rollout recorder: persists every subsequently appended item to
@@ -733,11 +750,39 @@ func (c *ACTX) handleUserInput(ctx context.Context, sub protocol.Submission) {
 	// until the turn completes.
 	// 运行轮次（采样循环）：从模型流式获取响应，执行工具调用，
 	// 重复直到产出最终助手消息。此调用阻塞直到轮次完成。
-	c.session.runTurn(ctx, turnID, sub.ID)
+	completed := c.session.runTurn(ctx, turnID, sub.ID)
+
+	// Automatic compaction: once a turn finishes normally and the latest
+	// prompt size has crossed the threshold of the model context window,
+	// summarize the conversation and fork onto a fresh thread id. This
+	// runs before turn_complete so the UI stays busy while it happens and
+	// the turn completion is reported against the new thread id.
+	// 自动压缩：轮次正常结束且最近一次提示规模越过模型上下文窗口阈值后，
+	// 摘要化对话并切换到新线程 id。该动作在 turn_complete 之前执行，
+	// 使 UI 在压缩期间保持忙碌，且轮次完成事件按新线程 id 上报。
+	if completed && c.shouldAutoCompact() {
+		c.handleCompact(ctx, sub)
+	}
 
 	// Announce turn completion so the UI resets its "running" state.
 	// 宣告轮次完成，让 UI 复位"运行中"状态。
 	c.session.sendEvent(protocol.TurnCompleteEvent(turnID))
+}
+
+// shouldAutoCompact reports whether the session's last model request used at
+// least 80% of the configured context window and there is context to compact.
+// shouldAutoCompact 报告最近一次模型请求是否已使用配置上下文窗口的 80%
+// 以上，且存在可压缩的上下文。
+func (c *ACTX) shouldAutoCompact() bool {
+	s := c.session
+	if s.lastInputTokens <= 0 || s.context.Len() <= 1 {
+		return false
+	}
+	limit := s.config.ModelContextWindow
+	if limit <= 0 {
+		limit = config.DefaultContextWindow
+	}
+	return float64(s.lastInputTokens) >= float64(limit)*0.8
 }
 
 // handleInterrupt aborts the current turn.
@@ -771,13 +816,104 @@ func (c *ACTX) handleShutdown(ctx context.Context, sub protocol.Submission) {
 func (c *ACTX) handleCompact(ctx context.Context, sub protocol.Submission) {
 	// Log the compaction request and its "full" flag for observability.
 	// 记录压缩请求及其 full 标志以便观测。
-	c.session.logger.Info("compact requested", "full", sub.Op.Full)
-	// TODO: implement compaction
-	// TODO: 实现压缩功能
-	// Intended behaviour: summarize older history via the model, then
-	// call ContextManager.Compact(summary, keepRecent) so the window
-	// shrinks while the recent context stays intact.
-	// 预期行为：通过模型对较早历史生成摘要，然后调用
-	// ContextManager.Compact(summary, keepRecent)，
-	// 在保留近期上下文的同时收缩窗口。
+	s := c.session
+	s.logger.Info("compact requested", "full", sub.Op.Full)
+
+	oldID := s.threadID
+	items := s.context.Items()
+	// The first item is the static system prompt; everything after it
+	// (including a prior compaction summary) is the transcript to summarize.
+	// 首项是固定系统提示词；其后的全部内容（含上一次压缩摘要）才是待摘要
+	// 的对话记录。
+	transcript := items
+	if len(transcript) > 0 && transcript[0].Role == "system" {
+		transcript = transcript[1:]
+	}
+	if len(transcript) == 0 {
+		s.logger.Warn("compact skipped: no conversation context")
+		s.sendEvent(protocol.ContextCompactedEvent(oldID, "", "没有可压缩的对话上下文"))
+		return
+	}
+	// A context that holds only the previous compaction summary (no new
+	// turn since it was produced) has nothing left to compact; treat it as
+	// a successful no-op so a queued manual compact cannot re-summarize the
+	// summary right after an automatic compaction.
+	// 上下文只剩上一次压缩摘要（其后没有新对话）时已无可压缩内容；按成功
+	// 空操作处理，避免排队的手动压缩在自动压缩后立刻再摘要一次摘要。
+	if len(transcript) == 1 &&
+		strings.HasPrefix(transcript[0].GetText(), "Previous conversation summary:") {
+		s.logger.Info("compact skipped: context already compacted")
+		s.sendEvent(protocol.ContextCompactedEvent(oldID, oldID, ""))
+		return
+	}
+
+	summary, err := s.summarize(ctx, transcript)
+	if err != nil {
+		s.logger.Error("compact failed", "error", err)
+		s.sendEvent(protocol.ContextCompactedEvent(oldID, "", err.Error()))
+		return
+	}
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		s.logger.Error("compact failed: empty summary")
+		s.sendEvent(protocol.ContextCompactedEvent(oldID, "", "模型返回了空摘要"))
+		return
+	}
+
+	// Fork onto a fresh thread id carrying only system + summary. The old
+	// rollout and log stay untouched; the new rollout is seeded with the
+	// compacted context so a restart can resume it by the new id.
+	// 切换到仅含 system + summary 的新线程 id。旧 rollout 与日志保持不动；
+	// 新 rollout 以压缩后的上下文为初始条目，重启后可按新 id 恢复。
+	newID := protocol.NewThreadId()
+	s.context.Compact(summary, 0)
+	if s.config.ACTXHome != "" {
+		now := time.Now()
+		rec := rollout.NewRecorder(
+			filepath.Join(s.config.ACTXHome, "rollouts"),
+			rollout.SessionMeta{
+				SessionID: protocol.SessionId(newID),
+				ThreadID:  newID,
+				Model:     s.config.Model,
+				Provider:  s.config.ModelProvider,
+				Cwd:       s.config.Cwd,
+				CreatedAt: now,
+				UpdatedAt: now,
+				Platform:  runtime.GOOS + "/" + runtime.GOARCH,
+				Config:    s.config,
+			})
+		for _, item := range s.context.Items() {
+			// Do not persist the base system prompt: Spawn reinstalls it from
+			// config on resume, and keeping a copy here would duplicate it in
+			// the model input. Record the summary and everything after it.
+			// 不持久化基础系统提示词：恢复时 Spawn 会按配置重新安装，存一份
+			// 会导致模型输入重复。只记录摘要及其后的条目。
+			if item.IsMessage() && item.Role == "system" &&
+				!strings.HasPrefix(item.GetText(), "Previous conversation summary:") {
+				continue
+			}
+			rec.Record(item)
+		}
+		if err := rec.Save(); err != nil {
+			s.logger.Warn("save compacted rollout failed", "error", err)
+		}
+		s.rollout = rec
+		s.context.SetOnAppend(func(item protocol.ResponseItem) {
+			rec.Record(item)
+			_ = rec.Save()
+		})
+	}
+	oldLog := s.turnLog
+	newLog := NewTurnLogger(newID, s.config.ACTXHome)
+	setTurnLogConfig(newLog, s.config, s.config.BaseURL)
+	s.threadID = newID
+	s.turnLog = newLog
+	if s.client != nil {
+		s.client.SetRequestTrace(newLog.LogRequestBody)
+	}
+	oldLog.Close()
+	s.lastInputTokens = 0
+
+	s.logger.Info("context compacted", "oldThreadID", oldID, "newThreadID", newID)
+	s.sendEvent(protocol.ContextCompactedEvent(oldID, newID, ""))
 }

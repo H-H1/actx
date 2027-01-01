@@ -20,6 +20,84 @@ func TestFlexibleStringSliceVerbatim(t *testing.T) {
 	}
 }
 
+// TestParseShellArgsRepairsBareCommand 验证未加引号的裸命令被收窄修复。
+func TestParseShellArgsRepairsBareCommand(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+		cwd  string
+	}{
+		{
+			name: "bare pipeline with semicolons",
+			raw:  `{"command": Get-Location; Get-ChildItem -Force | Select-Object Mode, Name, Length | Format-Table -AutoSize}`,
+			want: []string{`Get-Location; Get-ChildItem -Force | Select-Object Mode, Name, Length | Format-Table -AutoSize`},
+		},
+		{
+			name: "bare command with embedded quotes",
+			raw:  `{"command": Get-Content "C:\Program Files\a.md" -Raw}`,
+			want: []string{`Get-Content "C:\Program Files\a.md" -Raw`},
+		},
+		{
+			name: "bare command with inner braces",
+			raw:  `{"command": foreach($i in 1..3) { Write-Output $i }}`,
+			want: []string{`foreach($i in 1..3) { Write-Output $i }`},
+		},
+		{
+			name: "bare command with trailing cwd",
+			raw:  `{"command": Get-Location, "cwd": "D:/repo"}`,
+			want: []string{"Get-Location"},
+			cwd:  "D:/repo",
+		},
+		{
+			name: "keys before command keep cwd",
+			raw:  `{"cwd": "D:/repo", "command": Get-Location}`,
+			want: []string{"Get-Location"},
+			cwd:  "D:/repo",
+		},
+		{
+			name: "string form still accepted",
+			raw:  `{"command": "Get-Location; Get-ChildItem", "cwd": "D:/repo"}`,
+			want: []string{"Get-Location; Get-ChildItem"},
+			cwd:  "D:/repo",
+		},
+		{
+			name: "array form still accepted",
+			raw:  `{"command": ["git", "log", "--oneline"]}`,
+			want: []string{"git", "log", "--oneline"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := parseShellArgs(tc.raw)
+			if err != nil {
+				t.Fatalf("parseShellArgs(%s): %v", tc.raw, err)
+			}
+			if !reflect.DeepEqual([]string(args.Command), tc.want) {
+				t.Fatalf("command = %q, want %q", []string(args.Command), tc.want)
+			}
+			if args.Cwd != tc.cwd {
+				t.Fatalf("cwd = %q, want %q", args.Cwd, tc.cwd)
+			}
+		})
+	}
+}
+
+// TestParseShellArgsRejectsUnsafeShapes 验证截断、畸形数组与含未知尾随字段的参数不被修复。
+func TestParseShellArgsRejectsUnsafeShapes(t *testing.T) {
+	for _, raw := range []string{
+		`{"command": Get-Location`,
+		`{"command": ["dir"`,
+		`{"command": ["dir", }`,
+		`{"command": }`,
+		`{"command": Get-Location, "other": "x"}`,
+	} {
+		if _, err := parseShellArgs(raw); err == nil {
+			t.Fatalf("parseShellArgs(%s) should fail", raw)
+		}
+	}
+}
+
 // TestStripNestedPowerShell 验证多余的 powershell 包装被剥离，$ 变量得以保留。
 func TestStripNestedPowerShell(t *testing.T) {
 	cases := []struct {

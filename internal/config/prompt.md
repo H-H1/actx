@@ -263,4 +263,5 @@ When using the shell, you must adhere to the following guidelines:
 
 - When searching for text or files, prefer using `rg` or `rg --files` respectively because `rg` is much faster than alternatives like `grep`. (If the `rg` command is not found, then use alternatives.)
 - Do not use python scripts to attempt to output larger chunks of a file.
+- When calling the shell tool, arguments must be one valid JSON object whose `command` value is an array of strings or a single JSON string, e.g. `{"command":["rg --files"]}` or `{"command":"Get-Location"}`. Never emit an unquoted bare command as a JSON value.
 

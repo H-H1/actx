@@ -141,6 +141,12 @@ type Session struct {
 	// 重建。条目经 ContextManager 的 onAppend 钩子到达；记录器为 nil
 	// （主目录解析失败或磁盘错误）时仅关闭持久化。
 	rollout *rollout.Recorder
+
+	// lastInputTokens is the prompt size of the most recent model call,
+	// used at turn end to decide whether automatic compaction is due.
+	// lastInputTokens 是最近一次模型调用的提示规模，轮次结束时用于判断
+	// 是否触发自动压缩。
+	lastInputTokens int
 }
 
 // SetPlanMode enables or disables plan mode for this session.
@@ -235,7 +241,7 @@ func (s *Session) requestApproval(req tools.ApprovalRequest) bool {
 // conversation to the model, processes the response, executes any tool
 // 处理响应，执行任何工具调用，并重复直到模型产生最终消息。
 // calls, and repeats until the model produces a final message.
-func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, submissionID protocol.SubmissionId) {
+func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, submissionID protocol.SubmissionId) bool {
 	turnCtx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
@@ -261,7 +267,7 @@ func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, sub
 		select {
 		case <-turnCtx.Done():
 			s.sendEvent(protocol.StreamErrorEvent(turnID, "turn cancelled"))
-			return
+			return false
 		default:
 		}
 
@@ -304,7 +310,7 @@ func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, sub
 			// 同时把失败写入线程日志：否则日志止于 "Request #N"，
 			// 无从得知出了什么问题。
 			s.turnLog.LogError(fmt.Sprintf("model request failed: %v", err))
-			return
+			return false
 		}
 
 		// Process the SSE stream.
@@ -313,11 +319,11 @@ func (s *Session) runTurn(parentCtx context.Context, turnID protocol.TurnId, sub
 		if err != nil {
 			s.sendEvent(protocol.StreamErrorEvent(turnID, err.Error()))
 			s.turnLog.LogError(err.Error())
-			return
+			return false
 		}
 
 		if !needsFollowUp {
-			return
+			return true
 		}
 	}
 }
@@ -423,6 +429,7 @@ func (s *Session) processStream(ctx context.Context, turnID protocol.TurnId, eve
 
 		case model.EventCompleted:
 			if ev.Usage != nil {
+				s.lastInputTokens = ev.Usage.InputTokens
 				s.sendEvent(protocol.TokenCountEvent(turnID, ev.Usage.InputTokens, ev.Usage.OutputTokens))
 			}
 
@@ -466,6 +473,63 @@ func (s *Session) processStream(ctx context.Context, turnID protocol.TurnId, eve
 	return needsFollowUp, nil
 }
 
+// summarize asks the model to produce a compacted handoff summary of the
+// supplied transcript, using config.CompactInstructions (compact.md) as the
+// system prompt. No tools are advertised so the model can only reply with
+// text.
+// summarize 让模型按 config.CompactInstructions（compact.md）为给定对话记录
+// 生成压缩交接摘要。请求不携带工具，模型只能返回文本。
+func (s *Session) summarize(ctx context.Context, transcript []protocol.ResponseItem) (string, error) {
+	prompt := model.Prompt{
+		Input:        transcript,
+		Instructions: config.CompactInstructions,
+		Model:        s.config.Model,
+	}
+	s.turnLog.LogRequest(prompt)
+
+	eventCh, err := s.client.Stream(ctx, prompt)
+	if err != nil {
+		s.turnLog.LogError(fmt.Sprintf("compact request failed: %v", err))
+		return "", fmt.Errorf("model request failed: %w", err)
+	}
+
+	var deltas strings.Builder
+	var final string
+	for ev := range eventCh {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		default:
+		}
+		if ev.Trail != "" {
+			s.turnLog.LogSSE(ev.Trail)
+		}
+		switch ev.Type {
+		case model.EventOutputTextDelta:
+			deltas.WriteString(ev.DeltaText)
+		case model.EventOutputItemDone:
+			if ev.Item != nil && ev.Item.IsMessage() && ev.Item.Role == "assistant" {
+				if text := ev.Item.GetText(); text != "" {
+					final = text
+				}
+			}
+		case model.EventIncomplete, model.EventError, model.EventFailed:
+			msg := "model stream error"
+			if ev.Err != nil {
+				msg = ev.Err.Error()
+			} else if ev.Item != nil {
+				msg = ev.Item.GetText()
+			}
+			s.turnLog.LogError(msg)
+			return "", fmt.Errorf("%s", msg)
+		}
+	}
+	if strings.TrimSpace(final) != "" {
+		return final, nil
+	}
+	return deltas.String(), nil
+}
+
 // executeToolCall dispatches a function call to the appropriate tool executor
 // executeToolCall 将函数调用分发到适当的工具执行器
 // and returns the output. It handles approval requests for commands that
@@ -498,13 +562,12 @@ func (s *Session) executeToolCall(ctx context.Context, turnID protocol.TurnId, i
 	// 使终端可渲染 "function_call: web_search {...}"。
 	s.sendEvent(protocol.ToolCallBeginEvent(turnID, item.CallID, item.Name, item.Arguments))
 
-	// Parse arguments if needed for cwd.
-	// 根据需要解析参数以获取 cwd。
-	var args struct {
-		Command []string `json:"command"`
-		Cwd     string   `json:"cwd,omitempty"`
-	}
-	_ = json.Unmarshal([]byte(item.Arguments), &args)
+	// Parse arguments if needed for cwd, using the same lenient parser as the
+	// shell tool so string-form commands and repaired bare-text arguments keep
+	// their cwd.
+	// 根据需要解析参数以获取 cwd，复用 shell 工具的宽松解析，确保字符串
+	// 形式命令与修复后的裸文本参数都能保留 cwd。
+	args, _ := parseShellArgs(item.Arguments)
 
 	cwd := args.Cwd
 	if cwd == "" {

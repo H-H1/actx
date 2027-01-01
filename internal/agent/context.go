@@ -120,12 +120,17 @@ func (cm *ContextManager) Compact(summary string, keepRecent int) {
 	if len(cm.items) > 0 && cm.items[0].Role == "system" {
 		newItems = append(newItems, cm.items[0])
 	}
-	// Add the summary as a system message.
-	// 将摘要添加为系统消息。
+	// Add the summary as a developer message: the model layer skips
+	// system messages (the base prompt travels via Instructions), while
+	// developer messages are serialized into the input like the skills
+	// catalog, so the summary actually reaches the model.
+	// 将摘要添加为 developer 消息：模型层会跳过 system 消息（基础提示词
+	// 经 Instructions 发送），而 developer 消息会像技能清单一样序列化进
+	// 输入，确保摘要真正送达模型。
 	if summary != "" {
-		newItems = append(newItems, protocol.NewSystemMessage(
-			"Previous conversation summary:\n"+summary,
-		))
+		msg := protocol.NewUserMessage("Previous conversation summary:\n" + summary)
+		msg.Role = "developer"
+		newItems = append(newItems, msg)
 	}
 	// Keep the most recent items.
 	// 保留最近的项目。

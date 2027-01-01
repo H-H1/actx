@@ -347,6 +347,10 @@ type EventMsg struct {
 	// Error
 	ErrorMsg string `json:"error,omitempty"`
 
+	// ContextCompacted
+	OldThreadID ThreadId `json:"old_thread_id,omitempty"`
+	NewThreadID ThreadId `json:"new_thread_id,omitempty"`
+
 	// Raw JSON for extensible fields
 	// 用于可扩展字段的原始 JSON
 	Raw json.RawMessage `json:"-"`
@@ -457,6 +461,20 @@ func PatchApprovalRequestEvent(turnID TurnId, callID CallId, patchContent string
 // TokenCountEvent 创建一个令牌计数事件。
 func TokenCountEvent(turnID TurnId, input, output int) EventMsg {
 	return EventMsg{Type: EvTokenCount, TurnID: turnID, InputTokens: input, OutputTokens: output}
+}
+
+// ContextCompactedEvent creates a context compaction completion event. On
+// success newID is the freshly allocated thread id carrying the compacted
+// context; on failure newID is empty and errMsg describes the failure.
+// ContextCompactedEvent 创建一个上下文压缩完成事件。成功时 newID 是承载压缩后
+// 上下文的新线程 id；失败时 newID 为空且 errMsg 描述失败原因。
+func ContextCompactedEvent(oldID, newID ThreadId, errMsg string) EventMsg {
+	return EventMsg{
+		Type:        EvContextCompacted,
+		OldThreadID: oldID,
+		NewThreadID: newID,
+		ErrorMsg:    errMsg,
+	}
 }
 
 // SessionConfiguredEvent creates a session configured event.

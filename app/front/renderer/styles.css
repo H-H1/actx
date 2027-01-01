@@ -635,12 +635,14 @@ img.hero-logo {
 
 /* ---------- token 用量圆环 ----------
    viewBox 提高到 72 并以 30px 显示：曲线采样更密，缩放后边缘更圆润；
-   圆头线帽 + 缓动动画让进度弧平滑生长。 */
+   圆头线帽 + 缓动动画让进度弧平滑生长。圆环本身是压缩按钮：默认圈内显示
+   用量文本，悬停/压缩中切换为"压缩"文案。 */
 .token-ring {
   position: relative; width: 30px; height: 30px; flex: none;
   display: flex; align-items: center; justify-content: center;
-  cursor: default;
+  padding: 0; cursor: pointer; border-radius: 50%;
 }
+.token-ring:disabled { cursor: default; }
 .token-ring svg { width: 30px; height: 30px; transform: rotate(-90deg); }
 .token-ring-bg, .token-ring-fg {
   fill: none; stroke-width: 5.5; stroke-linecap: round;
@@ -648,16 +650,27 @@ img.hero-logo {
 .token-ring-bg { stroke: var(--border); }
 .token-ring-fg { stroke: var(--accent); transition: stroke-dashoffset .6s cubic-bezier(.34, .08, .24, .96), stroke .3s; }
 .token-ring.warn .token-ring-fg { stroke: var(--danger-text, #e5484d); }
+.token-ring:hover:not(:disabled) .token-ring-fg { stroke: var(--accent); }
 #token-ring-text {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   font-size: 8px; font-weight: 600; color: var(--muted); letter-spacing: 0;
 }
+.token-ring-action {
+  position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+  font-size: 9px; font-weight: 600; color: var(--accent); letter-spacing: 0;
+}
+.token-ring:hover:not(:disabled) #token-ring-text { visibility: hidden; }
+.token-ring:hover:not(:disabled) .token-ring-action { display: flex; }
+.token-ring.compacting #token-ring-text { visibility: hidden; }
+.token-ring.compacting .token-ring-action { display: flex; font-size: 7px; color: var(--muted); }
 /* 自绘 UI 浮窗（tooltip）：fixed 定位跟随锚点，pointer-events:none 防抖动 */
 .ui-tooltip {
   position: fixed; z-index: 2000; pointer-events: none;
   background: var(--panel-2); color: var(--text);
   border: 1px solid var(--border); border-radius: 8px;
-  padding: 6px 10px; font-size: 11px; line-height: 1.6; white-space: nowrap;
+  padding: 6px 10px; font-size: 11px; line-height: 1.6;
+  white-space: pre-line; overflow-wrap: anywhere; width: max-content;
+  max-width: min(360px, calc((100vw - 16px) / var(--zoom, 1)));
   box-shadow: 0 6px 20px rgba(0, 0, 0, .35);
 }
 .mini-select {
@@ -680,6 +693,8 @@ img.hero-logo {
   padding: 0 var(--sp-3); background: var(--bg-deep); border-top: 1px solid var(--border);
   font-size: 11px; color: var(--muted); user-select: none; letter-spacing: .03em;
 }
+#workspace-label { cursor: pointer; transition: color .15s; }
+#workspace-label:hover { color: var(--accent); }
 #server-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--yellow); margin-right: var(--sp-2); }
 #server-dot.ok { background: var(--green); }
 #server-dot.err { background: var(--red); }

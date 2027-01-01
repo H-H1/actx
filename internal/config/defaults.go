@@ -1,4 +1,4 @@
-﻿// Package config implements the configuration system for the ACTX CLI agent.
+// Package config implements the configuration system for the ACTX CLI agent.
 //
 // This is a Go rewrite of the Rust ACTX-rs configuration crate. It provides
 // types for representing agent configuration, permission profiles, and sandbox
@@ -126,3 +126,13 @@ var BaseInstructions = strings.TrimSpace(strings.TrimPrefix(baseInstructionsMD, 
 var baseInstructionsZh string
 
 var BaseInstructionsZh = strings.TrimSpace(strings.TrimPrefix(baseInstructionsZh, "\uFEFF"))
+
+//go:embed compact.md
+var compactInstructionsMD string
+
+// CompactInstructions is the system prompt used when compacting the
+// conversation context. It is loaded at compile time from compact.md so the
+// prompt can be edited without touching Go source.
+// CompactInstructions 是压缩对话上下文时使用的系统提示词。编译期从
+// compact.md 加载，方便直接编辑提示词文件。
+var CompactInstructions = strings.TrimSpace(strings.TrimPrefix(compactInstructionsMD, "\uFEFF"))

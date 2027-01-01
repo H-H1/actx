@@ -262,6 +262,7 @@
 
 - 在搜索文本或文件时，优先使用 rg 或带参数的 rg，因为 rg 比 grep 等替代品快得多。（如果找不到 rg 命令，则使用替代品。）
 - 不要使用 Python 脚本尝试输出大块文件内容。
+- 调用 shell 工具时，参数必须是单个合法 JSON 对象，`command` 的值为字符串数组或单个 JSON 字符串，例如 `{"command":["rg --files"]}` 或 `{"command":"Get-Location"}`；绝不要把未加引号的裸命令作为 JSON 值。
 
 ## 更新计划工具
 

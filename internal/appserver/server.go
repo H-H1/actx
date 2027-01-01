@@ -167,7 +167,7 @@ func New(cfg *config.Config, apiKey, baseURL string) *Server {
 		baseURL:          baseURL,
 		threads:          make(map[string]*threadState),
 		pendingApprovals: make(map[int64]*pendingApproval),
-		launchID:         fmt.Sprintf("%x", time.Now().UnixNano())+fmt.Sprintf("%x", os.Getpid()),
+		launchID:         fmt.Sprintf("%x", time.Now().UnixNano()) + fmt.Sprintf("%x", os.Getpid()),
 	}
 	// The legacy <cwd>/.actx/config.json is deprecated for the desktop
 	// app: restore the last activated provider from providers.json so the
@@ -530,6 +530,8 @@ func (s *Server) handleRequest(ctx context.Context, id json.RawMessage, method s
 		s.handleSendUserMessage(id, params)
 	case "interruptConversation":
 		s.handleInterruptConversation(id, params)
+	case "context/compact", "compactConversation":
+		s.handleContextCompact(ctx, id, params)
 	case "addConversationListener", "removeConversationListener":
 		s.handleConversationListener(id, params)
 
@@ -1732,6 +1734,122 @@ func (s *Server) consumeEvents(ctx context.Context, threadID string) {
 		if !ok {
 			break
 		}
+		// Context compaction forks the conversation onto a new thread id:
+		// migrate the server-side thread entry before bridging any further
+		// events, so notifications from now on carry the new id.
+		// 上下文压缩会把会话派生到新线程 id：先迁移服务端线程条目再桥接
+		// 后续事件，使之后的通知都携带新 id。
+		if ev.Msg.Type == protocol.EvContextCompacted {
+			if newID := s.handleContextCompacted(threadID, ts, ev.Msg); newID != "" {
+				threadID = newID
+			}
+			continue
+		}
 		s.bridgeEvent(threadID, ts, ev)
 	}
+}
+
+// handleContextCompacted migrates the in-memory thread state from the old id
+// to the new id reported by the agent and notifies the client. The old
+// rollout and thread log on disk are intentionally left untouched so the
+// previous conversation remains traceable. Returns the new thread id on
+// success, or "" when compaction failed.
+// handleContextCompacted 把内存中的线程状态从旧 id 迁移到代理上报的新 id，
+// 并通知客户端。磁盘上的旧 rollout 与线程日志有意保持不变，使之前的对话
+// 仍可追溯。成功时返回新线程 id，失败时返回 ""。
+func (s *Server) handleContextCompacted(oldID string, ts *threadState, msg protocol.EventMsg) string {
+	if msg.ErrorMsg != "" || msg.NewThreadID == "" || msg.NewThreadID == oldID {
+		errMsg := msg.ErrorMsg
+		if errMsg == "" {
+			errMsg = "compaction did not produce a new conversation"
+		}
+		s.sendNotification("context/compacted", ContextCompactedParams{
+			ConversationID: oldID,
+			Error:          errMsg,
+		})
+		return ""
+	}
+	newID := msg.NewThreadID
+
+	s.mu.Lock()
+	if cur, ok := s.threads[oldID]; ok && cur == ts {
+		delete(s.threads, oldID)
+		ts.id = newID
+		ts.updatedAt = time.Now().Unix()
+		s.threads[newID] = ts
+	}
+	// Re-key any pending approval requests tied to the old thread id.
+	// 将绑定旧线程 id 的待决审批请求改挂到新 id。
+	for _, pa := range s.pendingApprovals {
+		if pa != nil && pa.threadID == oldID {
+			pa.threadID = newID
+		}
+	}
+	s.mu.Unlock()
+
+	s.sendNotification("context/compacted", ContextCompactedParams{
+		ConversationID:    oldID,
+		NewConversationID: newID,
+	})
+	return newID
+}
+
+// handleContextCompact queues a manual compaction op for the given thread.
+// If the thread is not in memory (e.g. the app-server restarted since the
+// conversation was opened), it is first rebuilt from its on-disk rollout
+// under the same id so compaction works on restored conversations too. The
+// result arrives asynchronously via a context/compacted notification.
+// handleContextCompact 为指定线程排队一次手动压缩操作。若线程不在内存中
+// （例如打开该会话后 app-server 重启过），先用磁盘上的 rollout 以同一 id
+// 重建线程，使恢复的会话也能压缩。结果通过 context/compacted 通知异步返回。
+func (s *Server) handleContextCompact(ctx context.Context, id json.RawMessage, params json.RawMessage) {
+	var p struct {
+		ThreadID       string `json:"threadId"`
+		ConversationID string `json:"conversationId"`
+		Legacy         bool   `json:"legacy,omitempty"`
+	}
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			s.sendError(id, ErrCodeInvalidParams, "invalid context/compact params")
+			return
+		}
+	}
+	threadID := p.ThreadID
+	if threadID == "" {
+		threadID = p.ConversationID
+	}
+	if threadID == "" {
+		s.sendError(id, ErrCodeInvalidParams, "threadId or conversationId is required")
+		return
+	}
+
+	s.mu.Lock()
+	ts, ok := s.threads[threadID]
+	s.mu.Unlock()
+
+	if !ok {
+		// Rebuild the thread from its saved rollout under the same id.
+		// 从保存的 rollout 以同一 id 重建线程。
+		ro, err := rollout.Load(filepath.Join(s.cfg.ACTXHome, "rollouts"), threadID)
+		if err != nil || len(ro.Entries) == 0 {
+			s.sendError(id, ErrCodeInternal, fmt.Sprintf("thread not found: %s", threadID))
+			return
+		}
+		items := make([]protocol.ResponseItem, 0, len(ro.Entries))
+		for _, e := range ro.Entries {
+			items = append(items, e.Item)
+		}
+		threadCfg := *s.cfg
+		if ro.Meta.Cwd != "" {
+			threadCfg.Cwd = ro.Meta.Cwd
+		}
+		ts, err = s.spawnThread(ctx, &threadCfg, threadID, threadCfg.Cwd, p.Legacy, items)
+		if err != nil {
+			s.sendError(id, ErrCodeInternal, fmt.Sprintf("failed to resume thread: %v", err))
+			return
+		}
+	}
+
+	ts.ACTX.Submit(protocol.NewCompactOp(false))
+	s.sendResponse(id, map[string]any{"ok": true})
 }
